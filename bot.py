@@ -1,15 +1,9 @@
 """
-Telegram-бот: поиск товаров со скидкой в магазинах «Магнит» рядом с вами.
-
-Возможности:
-  • поиск по названию, артикулу или ссылке на товар с magnit.ru
-  • выбор города (/city) или отправка геолокации
-  • настройка радиуса поиска (/radius)
-  • проверка наличия и цены в магазинах рядом, скидки подсвечиваются
-  • режим «только скидки» (/sale <запрос>)
+Telegram-бот: поиск товаров и скидок в «Магните» рядом.
+Управление через inline-кнопки, FSM, избранное и список покупок.
 
 Запуск: BOT_TOKEN=... python bot.py
-На Render добавляется health-сервер на PORT (чтобы бесплатный web service жил).
+На Render: health-сервер поднимается на PORT.
 """
 from __future__ import annotations
 
@@ -19,6 +13,7 @@ import json
 import logging
 import os
 import re
+import time
 from pathlib import Path
 
 import aiohttp
@@ -26,10 +21,14 @@ from aiohttp import web
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).parent / ".env")
+
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandStart
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command, CommandStart, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -39,7 +38,7 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 
-from magnit_api import MagnitAPI, MagnitError, geocode_city, Store, Product
+from magnit_api import MagnitAPI, MagnitError, Product, Store, geocode_city
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("magnit-bot")
@@ -48,13 +47,29 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 DATA_FILE = Path(os.getenv("DATA_FILE", str(Path(__file__).parent / "users.json")))
 DEFAULT_CITY = ("Москва", 55.7558, 37.6173)
 DEFAULT_RADIUS = 3.0
-MAX_RESULTS = 15
+MAX_RESULTS = 12
+WATCH_INTERVAL_MIN = int(os.getenv("WATCH_INTERVAL_MIN", "180"))
 
 router = Router()
 users: dict[str, dict] = {}
-# временное хранилище кандидатов: cb_token -> {"term": ..., "only_discount": ...}
-pending: dict[str, dict] = {}
-_cb_counter = 0
+
+Q: dict[str, dict] = {}
+PICK: dict[str, dict] = {}
+_qc = 0
+_pc = 0
+
+POPULAR_CITIES = ["Москва", "Санкт-Петербург", "Казань", "Екатеринбург",
+                  "Новосибирск", "Краснодар", "Нижний Новгород", "Ростов-на-Дону"]
+CATEGORIES = ["кофе", "молоко", "сыр", "шоколад", "чай", "печенье",
+              "сок", "масло сливочное", "курица", "яйца"]
+RADII = [1, 3, 5, 10, 15, 30]
+SORTS = {"discount": "🔥 скидка", "price": "💰 цена", "distance": "📏 ближе"}
+
+
+class S(StatesGroup):
+    search = State()
+    city = State()
+    list_add = State()
 
 
 # ---------------- персистентность ----------------
@@ -68,31 +83,91 @@ def load_users():
             users = {}
 
 
-def save_users():
+_save_task: asyncio.Task | None = None
+
+
+async def _save_soon():
+    await asyncio.sleep(1.5)
     try:
         DATA_FILE.write_text(json.dumps(users, ensure_ascii=False), encoding="utf-8")
     except Exception as e:
         log.warning("save_users failed: %s", e)
 
 
+def save_users():
+    global _save_task
+    if _save_task and not _save_task.done():
+        _save_task.cancel()
+    _save_task = asyncio.create_task(_save_soon())
+
+
 def get_user(uid: int) -> dict:
     key = str(uid)
-    if key not in users:
-        users[key] = {"city": DEFAULT_CITY[0], "lat": DEFAULT_CITY[1],
-                      "lon": DEFAULT_CITY[2], "radius": DEFAULT_RADIUS}
-    return users[key]
+    u = users.setdefault(key, {})
+    u.setdefault("city", DEFAULT_CITY[0])
+    u.setdefault("lat", DEFAULT_CITY[1])
+    u.setdefault("lon", DEFAULT_CITY[2])
+    u.setdefault("radius", DEFAULT_RADIUS)
+    u.setdefault("only_discount", False)
+    u.setdefault("sort", "discount")
+    u.setdefault("fav", [])
+    u.setdefault("list", [])
+    u.setdefault("watch", True)
+    u.setdefault("seen", {})
+    return u
 
 
-# ---------------- форматирование ----------------
+# ---------------- утилиты ----------------
 
 def esc(s: str) -> str:
-    return html.escape(s, quote=False)
+    return html.escape(str(s), quote=False)
+
+
+def new_q(**kw) -> str:
+    global _qc
+    _qc += 1
+    k = str(_qc)
+    Q[k] = kw
+    if len(Q) > 3000:
+        for old in list(Q)[:1000]:
+            Q.pop(old, None)
+    return k
+
+
+def new_pick(pid: str, name: str, only_discount: bool) -> str:
+    global _pc
+    _pc += 1
+    k = str(_pc)
+    PICK[k] = {"id": pid, "name": name, "od": only_discount}
+    if len(PICK) > 3000:
+        for old in list(PICK)[:1000]:
+            PICK.pop(old, None)
+    return k
+
+
+def btn(text: str, data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=text, callback_data=data)
+
+
+def kb(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def safe_edit(msg: Message, text: str, markup: InlineKeyboardMarkup | None = None):
+    try:
+        await msg.edit_text(text[:4000], reply_markup=markup, disable_web_page_preview=True)
+    except TelegramBadRequest as e:
+        if "message is not modified" in str(e):
+            return
+        try:
+            await msg.answer(text[:4000], reply_markup=markup, disable_web_page_preview=True)
+        except Exception:
+            pass
 
 
 def fmt_price(p: Product) -> str:
     if p.has_discount and p.old_price:
-        return (f"🔥 <b>{p.price:.2f} ₽</b>  <s>{p.old_price:.2f} ₽</s>  "
-                f"−{p.discount}%")
+        return f"🔥 <b>{p.price:.2f} ₽</b> <s>{p.old_price:.2f} ₽</s> −{p.discount}%"
     return f"<b>{p.price:.2f} ₽</b>"
 
 
@@ -101,259 +176,676 @@ def fmt_stock(q: int | None) -> str:
         return "в наличии"
     if q <= 5:
         return f"осталось {q} шт ⚠️"
-    return f"в наличии ({q} шт)"
+    return f"{q} шт"
 
 
-def main_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="📍 Отправить геолокацию", request_location=True)],
-            [KeyboardButton(text="🏙 Мой город"), KeyboardButton(text="ℹ️ Помощь")],
-        ],
-        resize_keyboard=True,
-        input_field_placeholder="Название товара, артикул или ссылка…",
-    )
-
-
-HELP = (
-    "🛒 <b>Бот поиска скидок в «Магните»</b>\n\n"
-    "Просто отправьте:\n"
-    "• <b>название товара</b> — например, <i>молоко сгущенное</i>\n"
-    "• <b>артикул</b> — например, <i>1000014681</i>\n"
-    "• <b>ссылку</b> с magnit.ru — <i>https://magnit.ru/product/…</i>\n\n"
-    "Бот найдёт товар и покажет, в каких магазинах рядом он есть, "
-    "по какой цене и со какой скидкой. 🔥\n\n"
-    "<b>Команды:</b>\n"
-    "/city Казань — установить город\n"
-    "/radius 5 — радиус поиска в км (1–30)\n"
-    "/sale кофе — искать только товары со скидкой\n"
-    "/settings — текущие настройки\n\n"
-    "📍 Ещё точнее: отправьте свою геолокацию кнопкой ниже.\n\n"
-    "⚠️ Цены и наличие — с сайта magnit.ru, могут отличаться от кассы. "
-    "Скидки «по карте» требуют карту лояльности «Магнит»."
-)
-
-
-# ---------------- хендлеры ----------------
-
-@router.message(CommandStart())
-async def cmd_start(m: Message):
-    u = get_user(m.from_user.id)
-    await m.answer(
-        f"Привет! 👋\n\n{HELP}\n\n"
-        f"Текущий город: <b>{esc(u['city'])}</b>, радиус: <b>{u['radius']:g} км</b>.",
-        reply_markup=main_keyboard(),
-    )
-
-
-@router.message(Command("help"))
-@router.message(F.text == "ℹ️ Помощь")
-async def cmd_help(m: Message):
-    await m.answer(HELP, reply_markup=main_keyboard())
-
-
-@router.message(Command("settings"))
-@router.message(F.text == "🏙 Мой город")
-async def cmd_settings(m: Message):
-    u = get_user(m.from_user.id)
-    await m.answer(
-        f"⚙️ <b>Настройки</b>\n"
-        f"Город: <b>{esc(u['city'])}</b>\n"
-        f"Координаты: {u['lat']:.4f}, {u['lon']:.4f}\n"
-        f"Радиус: <b>{u['radius']:g} км</b>\n\n"
-        f"Изменить: /city Название, /radius Число, или отправьте 📍 геолокацию.",
-        reply_markup=main_keyboard(),
-    )
-
-
-@router.message(Command("city"))
-async def cmd_city(m: Message):
-    name = (m.text or "").partition(" ")[2].strip()
-    if not name:
-        await m.answer("Укажите город: <code>/city Казань</code>")
-        return
-    msg = await m.answer(f"🔎 Ищу город «{esc(name)}»…")
-    async with aiohttp.ClientSession() as session:
-        geo = await geocode_city(session, name)
-    if not geo:
-        await msg.edit_text("Не нашёл такой город 😔 Попробуйте уточнить название или отправьте 📍 геолокацию.")
-        return
-    lat, lon, found = geo
-    u = get_user(m.from_user.id)
-    u.update(city=found, lat=lat, lon=lon)
-    save_users()
-    await msg.edit_text(f"✅ Город установлен: <b>{esc(found)}</b>\nРадиус: {u['radius']:g} км. Теперь отправьте название товара!")
-
-
-@router.message(Command("radius"))
-async def cmd_radius(m: Message):
-    arg = (m.text or "").partition(" ")[2].strip().replace(",", ".")
-    try:
-        r = float(arg)
-        if not 0.5 <= r <= 30:
-            raise ValueError
-    except ValueError:
-        await m.answer("Укажите радиус от 0.5 до 30 км: <code>/radius 5</code>")
-        return
-    u = get_user(m.from_user.id)
-    u["radius"] = r
-    save_users()
-    await m.answer(f"✅ Радиус поиска: <b>{r:g} км</b>")
-
-
-@router.message(F.location)
-async def on_location(m: Message):
-    u = get_user(m.from_user.id)
-    u.update(lat=m.location.latitude, lon=m.location.longitude, city="📍 моя геолокация")
-    save_users()
-    await m.answer(
-        f"✅ Геолокация сохранена! Буду искать в радиусе <b>{u['radius']:g} км</b> от вас.\n"
-        "Отправьте название товара, артикул или ссылку.",
-        reply_markup=main_keyboard(),
-    )
+def short(name: str, n: int = 40) -> str:
+    return name if len(name) <= n else name[:n - 1] + "…"
 
 
 URL_RE = re.compile(r"magnit\.ru/product/(\d{6,})", re.I)
 
 
 def parse_query(text: str) -> str | None:
-    """Извлекает артикул из ссылки или возвращает текст как есть."""
     m = URL_RE.search(text)
     if m:
         return m.group(1)
     return text.strip() or None
 
 
-def next_cb(term: str, only_discount: bool) -> str:
-    global _cb_counter
-    _cb_counter += 1
-    token = str(_cb_counter)
-    pending[token] = {"term": term, "only_discount": only_discount}
-    if len(pending) > 5000:
-        for k in list(pending)[:1000]:
-            pending.pop(k, None)
-    return token
+def sort_results(res: list[tuple[Store, Product]], mode: str):
+    if mode == "price":
+        res.sort(key=lambda sp: (sp[1].price, sp[0].distance_km))
+    elif mode == "distance":
+        res.sort(key=lambda sp: (sp[0].distance_km, sp[1].price))
+    else:
+        res.sort(key=lambda sp: (-sp[1].discount, sp[1].price, sp[0].distance_km))
 
 
-async def do_availability(m: Message, term: str, only_discount: bool):
-    u = get_user(m.from_user.id)
-    status = await m.answer(
-        f"🏪 Ищу магазины в радиусе {u['radius']:g} км ({esc(u['city'])})…"
+def in_fav(u: dict, pid: str) -> bool:
+    return any(x["id"] == pid for x in u["fav"])
+
+
+def in_list(u: dict, pid: str) -> bool:
+    return any(x["id"] == pid for x in u["list"])
+
+
+# ---------------- главное меню ----------------
+
+def menu_text(u: dict) -> str:
+    mode = "🔥 только скидки" if u["only_discount"] else "все товары"
+    return (f"🛒 <b>Магнит · скидки рядом</b>\n"
+            f"🏙 {esc(u['city'])} · радиус <b>{u['radius']:g} км</b> · {mode}\n\n"
+            f"Выберите действие кнопкой ниже 👇\n"
+            f"Или просто напишите название товара.")
+
+
+def menu_kb(u: dict) -> InlineKeyboardMarkup:
+    return kb([
+        [btn("🔎 Найти товар", "menu:search")],
+        [btn("🔥 Скидки рядом", "menu:deals")],
+        [btn(f"⭐ Избранное ({len(u['fav'])})", "fav:list"),
+         btn(f"🛒 Список ({len(u['list'])})", "list:view")],
+        [btn("⚙️ Настройки", "set:main"), btn("ℹ️ Помощь", "menu:help")],
+    ])
+
+
+def reply_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="📍 Отправить геолокацию", request_location=True)],
+                  [KeyboardButton(text="🏠 Меню")]],
+        resize_keyboard=True, input_field_placeholder="Название товара или ссылка…",
     )
+
+
+async def show_menu(m: Message, u: dict):
+    await m.answer(menu_text(u), reply_markup=menu_kb(u))
+
+
+# ---------------- рендер результата ----------------
+
+def render_result(u: dict, term: str, stores_n: int,
+                  res: list[tuple[Store, Product]], od: bool) -> tuple[str, InlineKeyboardMarkup, str | None]:
+    sort_results(res, u["sort"])
+    shown = res[:MAX_RESULTS]
+    first = shown[0][1]
+    lines = [f"🛒 <b>{esc(first.name)}</b>"]
+    if first.url:
+        lines.append(f'<a href="{first.url}">Карточка на magnit.ru</a>')
+    lines.append(f"Найдено в <b>{len(res)}</b> магазинах (проверено {stores_n}, показано {len(shown)})")
+    lines.append(f"Сортировка: {SORTS[u['sort']]}\n")
+    for i, (s, p) in enumerate(shown, 1):
+        badge = " · " + ", ".join(p.badges[:2]) if p.badges else ""
+        end = f" · акция до {esc(p.promo_end[:10])}" if p.promo_end else ""
+        lines.append(f"<b>{i}. {esc(s.type_name)}</b> — {esc(s.address)}\n"
+                     f"    {fmt_price(p)} · {fmt_stock(p.quantity)} · 📏 {s.distance_km:.1f} км{badge}{end}")
+    lines.append("\n⚠️ Данные с magnit.ru, касса может отличаться.")
+
+    # сохраняем результат для сортировки без повторного API-запроса
+    qk = new_q(kind="avail", term=term, od=od, pid=first.id, name=first.name,
+               res=res, stores_n=stores_n)
+    rows = [
+        [btn("🗺 Показать на карте", f"map:{qk}")],
+        [btn("⭐ В избранное" if not in_fav(u, first.id) else "💔 Убрать из избранного", f"fav:add:{qk}"),
+         btn("🛒 В список" if not in_list(u, first.id) else "➖ Убрать из списка", f"list:add:{qk}")],
+        [btn("↕️ Сортировка", f"sort:{qk}"), btn("🔄 Обновить", f"again:{qk}")],
+        [btn("🔎 Новый поиск", "menu:search"), btn("◀️ Меню", "menu:main")],
+    ]
+    return "\n".join(lines), kb(rows), first.image
+
+
+# ---------------- поиск ----------------
+
+async def run_availability(target: Message, uid: int, term: str, od: bool, edit: bool = True):
+    u = get_user(uid)
+    status = target if edit else await target.answer("⏳ Ищу…")
+    if edit:
+        await safe_edit(status, f"🏪 Ищу магазины в радиусе {u['radius']:g} км…")
     try:
         async with MagnitAPI() as api:
             stores = await api.stores_near(u["lat"], u["lon"], u["radius"])
             if not stores:
-                await status.edit_text(
-                    "😔 В этом радиусе магазинов «Магнит» не найдено.\n"
-                    "Увеличьте радиус (/radius 10) или смените город (/city)."
-                )
+                await safe_edit(status, "😔 Рядом нет магазинов «Магнит».",
+                                kb([[btn("⚙️ Изменить радиус", "set:radius")],
+                                    [btn("◀️ Меню", "menu:main")]]))
                 return
-            await status.edit_text(
-                f"🏪 Магазинов рядом: {len(stores)}. Проверяю наличие товара…"
-            )
-            results = await api.availability(term, stores, only_discount=only_discount)
+            if edit:
+                await safe_edit(status, f"🏪 Магазинов: {len(stores)}. Проверяю наличие…")
+            res = await api.availability(term, stores, only_discount=od)
     except MagnitError as e:
-        log.error("API error: %s", e)
-        await status.edit_text("😔 Сайт Магнита временно не отвечает. Попробуйте позже.")
+        log.error("API: %s", e)
+        await safe_edit(status, "😔 Магнит временно не отвечает. Попробуйте позже.",
+                        kb([[btn("🔄 Повторить", "menu:search")], [btn("◀️ Меню", "menu:main")]]))
         return
-
-    if not results:
-        extra = " со скидкой" if only_discount else ""
-        await status.edit_text(
-            f"😔 Товар{extra} не найден в магазинах рядом ({len(stores)} шт проверено).\n"
-            "Попробуйте увеличить радиус или изменить запрос."
-        )
+    if not res:
+        await safe_edit(status, f"😔 Не найдено{' со скидкой' if od else ''} в {len(stores)} магазинах рядом.",
+                        kb([[btn("⚙️ Увеличить радиус", "set:radius")],
+                            [btn("🔎 Новый поиск", "menu:search")], [btn("◀️ Меню", "menu:main")]]))
         return
-
-    shown = results[:MAX_RESULTS]
-    first = shown[0][1]
-    lines = [f"🛒 <b>{esc(first.name)}</b>"]
-    if first.url:
-        lines.append(f'<a href="{first.url}">Карточка товара на magnit.ru</a>')
-    lines.append(f"Найдено в {len(results)} магазинах рядом (показано {len(shown)}):\n")
-    for i, (s, p) in enumerate(shown, 1):
-        lines.append(
-            f"<b>{i}. {esc(s.type_name)}</b> — {esc(s.address)}\n"
-            f"    {fmt_price(p)} · {fmt_stock(p.quantity)} · 📏 {s.distance_km:.1f} км"
-        )
-    lines.append("\n⚠️ Наличие и цены с сайта magnit.ru и могут меняться в течение дня.")
-    text = "\n".join(lines)
-    await status.edit_text(text[:4000], disable_web_page_preview=True)
+    text, markup, _ = render_result(u, term, len(stores), res, od)
+    await safe_edit(status, text, markup)
 
 
-@router.message(Command("sale"))
-async def cmd_sale(m: Message):
-    term = (m.text or "").partition(" ")[2].strip()
-    if not term:
-        await m.answer("Что ищем со скидкой? Например: <code>/sale кофе</code>")
+async def handle_query(m: Message, term: str, od: bool | None = None):
+    u = get_user(m.from_user.id)
+    od = u["only_discount"] if od is None else od
+    if term.isdigit():
+        await run_availability(m, m.from_user.id, term, od, edit=False)
         return
-    await handle_query(m, term, only_discount=True)
+    status = await m.answer(f"🔎 Ищу «{esc(term)}» в каталоге…")
+    try:
+        async with MagnitAPI() as api:
+            stores = await api.stores_near(u["lat"], u["lon"], u["radius"])
+            code = stores[0].code if stores else "992301"
+            products = await api.search_products(term, store_code=code, limit=6, only_discount=od)
+    except MagnitError as e:
+        log.error("API: %s", e)
+        await safe_edit(status, "😔 Магнит временно не отвечает.", kb([[btn("◀️ Меню", "menu:main")]]))
+        return
+    if not products:
+        await safe_edit(status, f"😔 Ничего не нашёл по «{esc(term)}».",
+                        kb([[btn("🔎 Искать снова", "menu:search")], [btn("◀️ Меню", "menu:main")]]))
+        return
+    if len(products) == 1 or term.lower() in products[0].name.lower():
+        await run_availability(status, m.from_user.id, products[0].id, od, edit=True)
+        return
+    rows = []
+    for p in products[:6]:
+        price = f"🔥{p.price:.0f}₽ −{p.discount}%" if p.has_discount else f"{p.price:.0f}₽"
+        rows.append([btn(f"{short(p.name, 42)} · {price}", f"pick:{new_pick(p.id, p.name, od)}")])
+    rows.append([btn("🔎 Другой запрос", "menu:search"), btn("◀️ Меню", "menu:main")])
+    await safe_edit(status, f"Нашёл несколько товаров по «{esc(term)}». Выберите 👇", kb(rows))
+
+
+# ---------------- хендлеры меню ----------------
+
+@router.message(CommandStart())
+async def cmd_start(m: Message, state: FSMContext):
+    await state.clear()
+    await m.answer("Привет! 👋 Всё управление — кнопками.", reply_markup=reply_kb())
+    await show_menu(m, get_user(m.from_user.id))
+
+
+@router.message(Command("menu"))
+@router.message(F.text == "🏠 Меню")
+async def cmd_menu(m: Message, state: FSMContext):
+    await state.clear()
+    await show_menu(m, get_user(m.from_user.id))
+
+
+@router.callback_query(F.data == "menu:main")
+async def cb_menu(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await cb.answer()
+    await safe_edit(cb.message, menu_text(get_user(cb.from_user.id)), menu_kb(get_user(cb.from_user.id)))
+
+
+@router.callback_query(F.data == "menu:help")
+async def cb_help(cb: CallbackQuery):
+    await cb.answer()
+    txt = ("ℹ️ <b>Как пользоваться</b>\n\n"
+           "• 🔎 <b>Найти товар</b> — название, артикул или ссылка magnit.ru\n"
+           "• 🔥 <b>Скидки рядом</b> — категории или свой запрос\n"
+           "• ⭐ <b>Избранное</b> — сохранённые товары и уведомления о снижении цены\n"
+           "• 🛒 <b>Список покупок</b> — проверка всего списка разом\n"
+           "• ⚙️ <b>Настройки</b> — город, радиус, сортировка\n\n"
+           "Текст можно писать в любой момент — это поиск.\n"
+           "⚠️ Цены и остатки с сайта, могут отличаться от кассы.")
+    await safe_edit(cb.message, txt, kb([[btn("◀️ Меню", "menu:main")]]))
+
+
+@router.callback_query(F.data == "menu:search")
+async def cb_search(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    await state.set_state(S.search)
+    await safe_edit(cb.message, "🔎 Напишите <b>название товара</b>, артикул или ссылку с magnit.ru:",
+                    kb([[btn("✖️ Отмена", "menu:main")]]))
+
+
+@router.message(StateFilter(S.search), F.text)
+async def on_search_text(m: Message, state: FSMContext):
+    term = parse_query(m.text or "")
+    await state.clear()
+    if term:
+        await handle_query(m, term)
 
 
 @router.callback_query(F.data.startswith("pick:"))
-async def on_pick(cb: CallbackQuery):
-    token = cb.data.split(":", 1)[1]
-    info = pending.pop(token, None)
+async def cb_pick(cb: CallbackQuery):
+    info = PICK.get(cb.data.split(":", 1)[1])
     await cb.answer()
     if not info:
-        await cb.message.answer("Запрос устарел, отправьте его ещё раз 🙏")
+        await safe_edit(cb.message, "Запрос устарел 🙏", kb([[btn("🔎 Новый поиск", "menu:search")]]))
         return
-    await cb.message.edit_text(f"🔎 Выбрано: <b>{esc(info['term'])}</b>")
-    await do_availability(cb.message, info["term"], info["only_discount"])
+    await run_availability(cb.message, cb.from_user.id, info["id"], info["od"], edit=True)
 
 
-@router.message(F.text)
-async def on_text(m: Message):
+# ---------------- скидки рядом ----------------
+
+@router.callback_query(F.data == "menu:deals")
+async def cb_deals(cb: CallbackQuery):
+    await cb.answer()
+    rows = [[btn(c.capitalize(), f"deal:{new_pick(c, c, True)}")] for c in CATEGORIES[:8]]
+    pairs = [rows[i] + rows[i + 1] for i in range(0, len(rows) - 1, 2)]
+    pairs.append([btn("✏️ Свой запрос", "menu:search")])
+    pairs.append([btn("◀️ Меню", "menu:main")])
+    await safe_edit(cb.message, "🔥 <b>Что ищем со скидкой?</b>", kb(pairs))
+
+
+@router.callback_query(F.data.startswith("deal:"))
+async def cb_deal_pick(cb: CallbackQuery):
+    info = PICK.get(cb.data.split(":", 1)[1])
+    await cb.answer()
+    if not info:
+        await safe_edit(cb.message, "Устарело 🙏", kb([[btn("🔥 Скидки", "menu:deals")]]))
+        return
+    await handle_query(cb.message, info["name"], od=True)
+
+
+# ---------------- настройки ----------------
+
+@router.callback_query(F.data == "set:main")
+async def cb_settings(cb: CallbackQuery):
+    await cb.answer()
+    u = get_user(cb.from_user.id)
+    txt = (f"⚙️ <b>Настройки</b>\n\n"
+           f"🏙 Город: <b>{esc(u['city'])}</b>\n"
+           f"📍 {u['lat']:.4f}, {u['lon']:.4f}\n"
+           f"📏 Радиус: <b>{u['radius']:g} км</b>\n"
+           f"↕️ Сортировка: <b>{SORTS[u['sort']]}</b>\n"
+           f"🔥 Только скидки: <b>{'да' if u['only_discount'] else 'нет'}</b>\n"
+           f"🔔 Автопроверка избранного: <b>{'вкл' if u['watch'] else 'выкл'}</b>")
+    rows = [
+        [btn("🏙 Город", "set:city"), btn("📏 Радиус", "set:radius")],
+        [btn(f"↕️ Сортировка: {SORTS[u['sort']]}", "set:sort")],
+        [btn(f"🔥 Только скидки: {'✅' if u['only_discount'] else '⬜️'}", "set:od")],
+        [btn(f"🔔 Уведомления: {'✅' if u['watch'] else '⬜️'}", "set:watch")],
+        [btn("◀️ Меню", "menu:main")],
+    ]
+    await safe_edit(cb.message, txt, kb(rows))
+
+
+@router.callback_query(F.data == "set:od")
+async def cb_od(cb: CallbackQuery):
+    u = get_user(cb.from_user.id)
+    u["only_discount"] = not u["only_discount"]
+    save_users()
+    await cb.answer("Только скидки: " + ("вкл" if u["only_discount"] else "выкл"))
+    await cb_settings(cb)
+
+
+@router.callback_query(F.data == "set:watch")
+async def cb_watch(cb: CallbackQuery):
+    u = get_user(cb.from_user.id)
+    u["watch"] = not u["watch"]
+    save_users()
+    await cb.answer("Уведомления: " + ("вкл" if u["watch"] else "выкл"))
+    await cb_settings(cb)
+
+
+@router.callback_query(F.data == "set:sort")
+async def cb_sort_setting(cb: CallbackQuery):
+    u = get_user(cb.from_user.id)
+    order = list(SORTS)
+    u["sort"] = order[(order.index(u["sort"]) + 1) % len(order)]
+    save_users()
+    await cb.answer("Сортировка: " + SORTS[u["sort"]])
+    await cb_settings(cb)
+
+
+@router.callback_query(F.data == "set:radius")
+async def cb_radius(cb: CallbackQuery):
+    await cb.answer()
+    u = get_user(cb.from_user.id)
+    row = [btn(f"{'✅ ' if abs(u['radius'] - r) < 0.01 else ''}{r} км", f"rad:{r}") for r in RADII]
+    await safe_edit(cb.message, f"📏 Радиус поиска (сейчас {u['radius']:g} км):",
+                    kb([row[:3], row[3:], [btn("◀️ Настройки", "set:main")]]))
+
+
+@router.callback_query(F.data.startswith("rad:"))
+async def cb_rad_set(cb: CallbackQuery):
+    u = get_user(cb.from_user.id)
+    u["radius"] = float(cb.data.split(":")[1])
+    save_users()
+    await cb.answer(f"Радиус: {u['radius']:g} км")
+    await cb_settings(cb)
+
+
+@router.callback_query(F.data == "set:city")
+async def cb_city(cb: CallbackQuery):
+    await cb.answer()
+    rows = [[btn(c, f"city:{new_pick(c, c, False)}")] for c in POPULAR_CITIES[:6]]
+    pairs = [rows[i] + rows[i + 1] for i in range(0, len(rows) - 1, 2)]
+    pairs.append([btn("✏️ Ввести свой город", "city:manual")])
+    pairs.append([btn("📍 Использовать геолокацию", "city:geo")])
+    pairs.append([btn("◀️ Настройки", "set:main")])
+    await safe_edit(cb.message, "🏙 Выберите город:", kb(pairs))
+
+
+@router.callback_query(F.data == "city:manual")
+async def cb_city_manual(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    await state.set_state(S.city)
+    await safe_edit(cb.message, "✏️ Напишите название города:", kb([[btn("✖️ Отмена", "set:city")]]))
+
+
+@router.callback_query(F.data == "city:geo")
+async def cb_city_geo(cb: CallbackQuery):
+    await cb.answer("Нажмите кнопку «📍 Отправить геолокацию» внизу чата", show_alert=True)
+
+
+@router.message(StateFilter(S.city), F.text)
+async def on_city_text(m: Message, state: FSMContext):
+    name = (m.text or "").strip()
+    await state.clear()
+    msg = await m.answer(f"🔎 Ищу «{esc(name)}»…")
+    async with aiohttp.ClientSession() as s:
+        geo = await geocode_city(s, name)
+    if not geo:
+        await safe_edit(msg, "😔 Не нашёл такой город.", kb([[btn("🏙 Выбрать город", "set:city")]]))
+        return
+    lat, lon, found = geo
+    u = get_user(m.from_user.id)
+    u.update(city=found, lat=lat, lon=lon)
+    save_users()
+    await safe_edit(msg, f"✅ Город: <b>{esc(found)}</b>", kb([[btn("◀️ Меню", "menu:main")]]))
+
+
+@router.callback_query(F.data.startswith("city:"))
+async def cb_city_pick(cb: CallbackQuery):
+    info = PICK.get(cb.data.split(":", 1)[1])
+    await cb.answer()
+    if not info:
+        await safe_edit(cb.message, "Устарело 🙏", kb([[btn("🏙 Город", "set:city")]]))
+        return
+    async with aiohttp.ClientSession() as s:
+        geo = await geocode_city(s, info["name"])
+    if not geo:
+        await safe_edit(cb.message, "😔 Не удалось найти город.", kb([[btn("🏙 Город", "set:city")]]))
+        return
+    lat, lon, found = geo
+    u = get_user(cb.from_user.id)
+    u.update(city=found, lat=lat, lon=lon)
+    save_users()
+    await cb_settings(cb)
+
+
+@router.message(F.location)
+async def on_location(m: Message, state: FSMContext):
+    await state.clear()
+    u = get_user(m.from_user.id)
+    u.update(lat=m.location.latitude, lon=m.location.longitude, city="📍 моя геолокация")
+    save_users()
+    await m.answer(f"✅ Геолокация сохранена · радиус {u['radius']:g} км", reply_markup=reply_kb())
+    await show_menu(m, u)
+
+
+# ---------------- действия с результатом ----------------
+
+@router.callback_query(F.data.startswith("sort:"))
+async def cb_sort_res(cb: CallbackQuery):
+    q = Q.get(cb.data.split(":", 1)[1])
+    u = get_user(cb.from_user.id)
+    order = list(SORTS)
+    u["sort"] = order[(order.index(u["sort"]) + 1) % len(order)]
+    save_users()
+    await cb.answer("Сортировка: " + SORTS[u["sort"]])
+    if q and "res" in q:
+        text, markup, _ = render_result(u, q["term"], q["stores_n"], q["res"], q["od"])
+        await safe_edit(cb.message, text, markup)
+    else:
+        await cb_again(cb)
+
+
+@router.callback_query(F.data.startswith("again:"))
+async def cb_again(cb: CallbackQuery):
+    q = Q.get(cb.data.split(":", 1)[1])
+    await cb.answer("Обновляю…")
+    if not q:
+        await safe_edit(cb.message, "Устарело 🙏", kb([[btn("◀️ Меню", "menu:main")]]))
+        return
+    await run_availability(cb.message, cb.from_user.id, q["term"], q["od"], edit=True)
+
+
+@router.callback_query(F.data.startswith("map:"))
+async def cb_map(cb: CallbackQuery):
+    q = Q.get(cb.data.split(":", 1)[1])
+    await cb.answer()
+    if not q:
+        return
+    u = get_user(cb.from_user.id)
+    await cb.message.answer_venue(
+        latitude=u["lat"], longitude=u["lon"],
+        title="Ваша точка поиска", address=f"{u['city']} · {u['radius']:g} км",
+    )
+
+
+# ---------------- избранное ----------------
+
+@router.callback_query(F.data.startswith("fav:add:"))
+async def cb_fav_add(cb: CallbackQuery):
+    q = Q.get(cb.data.split(":", 1)[1])
+    u = get_user(cb.from_user.id)
+    if not q or not q.get("pid"):
+        await cb.answer("Устарело", show_alert=True)
+        return
+    pid, name = q["pid"], q.get("name", pid)
+    if in_fav(u, pid):
+        u["fav"] = [x for x in u["fav"] if x["id"] != pid]
+        await cb.answer("Убрано из избранного")
+    else:
+        u["fav"].append({"id": pid, "name": name})
+        await cb.answer("⭐ Добавлено в избранное")
+    save_users()
+    if "res" in q:
+        text, markup, _ = render_result(u, q["term"], q["stores_n"], q["res"], q["od"])
+        await safe_edit(cb.message, text, markup)
+
+
+@router.callback_query(F.data == "fav:list")
+async def cb_fav_list(cb: CallbackQuery):
+    await cb.answer()
+    u = get_user(cb.from_user.id)
+    if not u["fav"]:
+        await safe_edit(cb.message, "⭐ Избранное пусто.\nНайдите товар и нажмите «⭐ В избранное».",
+                        kb([[btn("🔎 Найти товар", "menu:search")], [btn("◀️ Меню", "menu:main")]]))
+        return
+    rows = []
+    for x in u["fav"][:15]:
+        k = new_pick(x["id"], x["name"], False)
+        rows.append([btn(f"🔎 {short(x['name'], 34)}", f"pick:{k}"), btn("🗑", f"fav:del:{k}")])
+    rows.append([btn("🔎 Проверить всё", "fav:check")])
+    rows.append([btn("◀️ Меню", "menu:main")])
+    await safe_edit(cb.message, f"⭐ <b>Избранное</b> ({len(u['fav'])})", kb(rows))
+
+
+@router.callback_query(F.data.startswith("fav:del:"))
+async def cb_fav_del(cb: CallbackQuery):
+    info = PICK.get(cb.data.split(":", 1)[2])
+    u = get_user(cb.from_user.id)
+    if info:
+        u["fav"] = [x for x in u["fav"] if x["id"] != info["id"]]
+        save_users()
+    await cb.answer("Удалено")
+    await cb_fav_list(cb)
+
+
+@router.callback_query(F.data == "fav:check")
+async def cb_fav_check(cb: CallbackQuery):
+    await cb.answer("Проверяю…")
+    u = get_user(cb.from_user.id)
+    await safe_edit(cb.message, "⏳ Проверяю избранное…")
+    lines = ["⭐ <b>Избранное рядом</b>\n"]
+    async with MagnitAPI() as api:
+        stores = await api.stores_near(u["lat"], u["lon"], u["radius"])
+        for x in u["fav"][:10]:
+            try:
+                res = await api.availability(x["id"], stores)
+            except MagnitError:
+                res = []
+            if res:
+                sort_results(res, u["sort"])
+                s, p = res[0]
+                lines.append(f"✅ <b>{esc(short(x['name'], 45))}</b>\n"
+                             f"    {fmt_price(p)} · {esc(s.address)} · {s.distance_km:.1f} км")
+            else:
+                lines.append(f"❌ <b>{esc(short(x['name'], 45))}</b> — нет рядом")
+    await safe_edit(cb.message, "\n".join(lines),
+                    kb([[btn("⭐ К избранному", "fav:list")], [btn("◀️ Меню", "menu:main")]]))
+
+
+# ---------------- список покупок ----------------
+
+@router.callback_query(F.data.startswith("list:add:"))
+async def cb_list_add(cb: CallbackQuery):
+    q = Q.get(cb.data.split(":", 1)[1])
+    u = get_user(cb.from_user.id)
+    if not q or not q.get("pid"):
+        await cb.answer("Устарело", show_alert=True)
+        return
+    pid, name = q["pid"], q.get("name", pid)
+    if in_list(u, pid):
+        u["list"] = [x for x in u["list"] if x["id"] != pid]
+        await cb.answer("Убрано из списка")
+    else:
+        u["list"].append({"id": pid, "name": name})
+        await cb.answer("🛒 Добавлено в список")
+    save_users()
+    if "res" in q:
+        text, markup, _ = render_result(u, q["term"], q["stores_n"], q["res"], q["od"])
+        await safe_edit(cb.message, text, markup)
+
+
+@router.callback_query(F.data == "list:view")
+async def cb_list_view(cb: CallbackQuery):
+    await cb.answer()
+    u = get_user(cb.from_user.id)
+    rows = []
+    for x in u["list"][:15]:
+        k = new_pick(x["id"], x["name"], False)
+        rows.append([btn(f"🛒 {short(x['name'], 34)}", f"pick:{k}"), btn("🗑", f"list:del:{k}")])
+    rows.append([btn("➕ Добавить товар", "list:new")])
+    if u["list"]:
+        rows.append([btn("🔎 Проверить всё", "list:check"), btn("🧹 Очистить", "list:clear")])
+    rows.append([btn("◀️ Меню", "menu:main")])
+    txt = f"🛒 <b>Список покупок</b> ({len(u['list'])})" if u["list"] else "🛒 Список пуст. Добавьте товары."
+    await safe_edit(cb.message, txt, kb(rows))
+
+
+@router.callback_query(F.data == "list:new")
+async def cb_list_new(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    await state.set_state(S.list_add)
+    await safe_edit(cb.message, "➕ Напишите название товара для списка:",
+                    kb([[btn("✖️ Отмена", "list:view")]]))
+
+
+@router.message(StateFilter(S.list_add), F.text)
+async def on_list_add(m: Message, state: FSMContext):
     term = parse_query(m.text or "")
+    await state.clear()
+    u = get_user(m.from_user.id)
     if not term:
         return
-    await handle_query(m, term, only_discount=False)
-
-
-async def handle_query(m: Message, term: str, only_discount: bool):
-    # артикул или ссылка — сразу проверяем наличие
-    if term.isdigit():
-        await do_availability(m, term, only_discount)
-        return
-
-    u = get_user(m.from_user.id)
-    status = await m.answer(f"🔎 Ищу «{esc(term)}» в каталоге Магнита…")
+    msg = await m.answer("🔎 Ищу товар…")
     try:
         async with MagnitAPI() as api:
-            # ищем в ближайшем магазине, чтобы каталог был локальным
             stores = await api.stores_near(u["lat"], u["lon"], u["radius"])
-            store_code = stores[0].code if stores else None
-            products = await api.search_products(
-                term, store_code=store_code or "992301", limit=6, only_discount=only_discount
-            )
-    except MagnitError as e:
-        log.error("API error: %s", e)
-        await status.edit_text("😔 Сайт Магнита временно не отвечает. Попробуйте позже.")
+            prods = await api.search_products(term, store_code=stores[0].code if stores else "992301", limit=1)
+    except MagnitError:
+        prods = []
+    if not prods:
+        await safe_edit(msg, "😔 Не нашёл такой товар.", kb([[btn("🛒 К списку", "list:view")]]))
         return
+    p = prods[0]
+    if not in_list(u, p.id):
+        u["list"].append({"id": p.id, "name": p.name})
+        save_users()
+    await safe_edit(msg, f"✅ Добавлено: <b>{esc(p.name)}</b>",
+                    kb([[btn("➕ Ещё", "list:new")], [btn("🛒 К списку", "list:view")]]))
 
-    if not products:
-        extra = " со скидкой" if only_discount else ""
-        await status.edit_text(f"😔 Ничего не нашёл по запросу «{esc(term)}»{extra}. Попробуйте другое название.")
+
+@router.callback_query(F.data.startswith("list:del:"))
+async def cb_list_del(cb: CallbackQuery):
+    info = PICK.get(cb.data.split(":", 1)[2])
+    u = get_user(cb.from_user.id)
+    if info:
+        u["list"] = [x for x in u["list"] if x["id"] != info["id"]]
+        save_users()
+    await cb.answer("Удалено")
+    await cb_list_view(cb)
+
+
+@router.callback_query(F.data == "list:clear")
+async def cb_list_clear(cb: CallbackQuery):
+    u = get_user(cb.from_user.id)
+    u["list"] = []
+    save_users()
+    await cb.answer("Список очищен")
+    await cb_list_view(cb)
+
+
+@router.callback_query(F.data == "list:check")
+async def cb_list_check(cb: CallbackQuery):
+    await cb.answer("Проверяю…")
+    u = get_user(cb.from_user.id)
+    await safe_edit(cb.message, "⏳ Проверяю список по магазинам рядом…")
+    async with MagnitAPI() as api:
+        stores = await api.stores_near(u["lat"], u["lon"], u["radius"])
+        found: dict[str, dict] = {}
+        for x in u["list"][:12]:
+            try:
+                res = await api.availability(x["id"], stores)
+            except MagnitError:
+                continue
+            for s, p in res:
+                d = found.setdefault(s.code, {"store": s, "items": [], "sum": 0.0})
+                if any(i["id"] == x["id"] for i in d["items"]):
+                    continue
+                d["items"].append({"id": x["id"], "name": p.name, "price": p.price})
+                d["sum"] += p.price
+    if not found:
+        await safe_edit(cb.message, "😔 Ничего из списка не найдено рядом.",
+                        kb([[btn("⚙️ Радиус", "set:radius")], [btn("◀️ Меню", "menu:main")]]))
         return
+    best = sorted(found.values(), key=lambda d: (-len(d["items"]), d["sum"]))[:5]
+    total = len(u["list"])
+    lines = [f"🛒 <b>Список покупок</b> · {total} поз. · проверено {len(stores)} магазинов\n"]
+    for i, d in enumerate(best, 1):
+        s = d["store"]
+        lines.append(f"<b>{i}. {esc(s.type_name)}</b> — {esc(s.address)} · {s.distance_km:.1f} км")
+        lines.append(f"    Собрано <b>{len(d['items'])}/{total}</b> на <b>{d['sum']:.2f} ₽</b>")
+        miss = [x["name"] for x in u["list"] if x["id"] not in {i2["id"] for i2 in d["items"]}]
+        if miss:
+            lines.append("    Нет: " + esc(", ".join(short(m, 22) for m in miss[:4])))
+        lines.append("")
+    await safe_edit(cb.message, "\n".join(lines),
+                    kb([[btn("🔄 Обновить", "list:check")], [btn("🛒 К списку", "list:view")],
+                        [btn("◀️ Меню", "menu:main")]]))
 
-    if len(products) == 1 or term.lower() in products[0].name.lower():
-        # достаточно точное совпадение — сразу наличие
-        await status.edit_text(f"🔎 Нашёл: <b>{esc(products[0].name)}</b>")
-        await do_availability(m, products[0].id, only_discount)
-        return
 
-    buttons = []
-    for p in products[:6]:
-        price = f"🔥{p.price:.0f}₽ −{p.discount}%" if p.has_discount else f"{p.price:.0f}₽"
-        label = f"{p.name[:48]} · {price}"
-        buttons.append([InlineKeyboardButton(
-            text=label, callback_data=f"pick:{next_cb(p.id, only_discount)}"
-        )])
-    await status.edit_text(
-        f"Нашёл несколько товаров по запросу «{esc(term)}». Выберите нужный 👇",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-    )
+# ---------------- свободный текст = поиск ----------------
+
+@router.message(F.text)
+async def on_text(m: Message, state: FSMContext):
+    await state.clear()
+    term = parse_query(m.text or "")
+    if term:
+        await handle_query(m, term)
+
+
+# ---------------- фоновая проверка избранного ----------------
+
+async def watch_loop(bot: Bot):
+    while True:
+        await asyncio.sleep(WATCH_INTERVAL_MIN * 60)
+        for uid, u in list(users.items()):
+            if not u.get("watch") or not u.get("fav"):
+                continue
+            try:
+                async with MagnitAPI() as api:
+                    stores = await api.stores_near(u["lat"], u["lon"], u["radius"])
+                    if not stores:
+                        continue
+                    msgs = []
+                    for x in u["fav"][:8]:
+                        res = await api.availability(x["id"], stores)
+                        if not res:
+                            continue
+                        res.sort(key=lambda sp: sp[1].price)
+                        s, p = res[0]
+                        prev = u["seen"].get(x["id"])
+                        if prev and (p.price < prev["price"] or p.discount > prev["disc"]):
+                            msgs.append(f"🔻 <b>{esc(short(p.name, 45))}</b>\n"
+                                        f"    {fmt_price(p)} · {esc(s.address)} · {s.distance_km:.1f} км")
+                        u["seen"][x["id"]] = {"price": p.price, "disc": p.discount}
+                    if msgs:
+                        await bot.send_message(int(uid), "🔔 <b>Избранное подешевело!</b>\n\n" + "\n".join(msgs),
+                                               reply_markup=kb([[btn("⭐ Избранное", "fav:list")]]))
+                save_users()
+                await asyncio.sleep(2)
+            except Exception as e:
+                log.warning("watch %s: %s", uid, e)
 
 
 # ---------------- запуск ----------------
@@ -371,27 +863,27 @@ async def run_health_server():
     app.router.add_get("/health", health_handler)
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
+    await web.TCPSite(runner, "0.0.0.0", port).start()
     log.info("Health server on :%s", port)
     return runner
 
 
 async def main():
     if not BOT_TOKEN:
-        raise SystemExit("BOT_TOKEN не задан! Получите токен у @BotFather и задайте переменную окружения BOT_TOKEN.")
+        raise SystemExit("BOT_TOKEN не задан!")
     load_users()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     dp.include_router(router)
     await run_health_server()
-    log.info("Bot starting (long polling)…")
+    asyncio.create_task(watch_loop(bot))
     await bot.delete_webhook(drop_pending_updates=True)
+    log.info("Bot starting (long polling)…")
     await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except (KeyboardInterrupt, SystemExit) as e:
-        log.info("Stopped: %s", e)
+    except (KeyboardInterrupt, SystemExit):
+        log.info("Stopped")
