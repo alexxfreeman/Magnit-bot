@@ -257,21 +257,63 @@ class MagnitAPI:
 # ---------- геокодинг ----------
 
 async def geocode_city(session: aiohttp.ClientSession, city: str) -> tuple[float, float, str] | None:
-    """Геокодинг города через Nominatim (OpenStreetMap)."""
+    """Геокодинг города через Nominatim (OpenStreetMap) или fallback на известный список."""
+    
+    # Fallback список с координатами популярных городов
+    KNOWN_CITIES = {
+        "москва": (55.7558, 37.6173, "Москва"),
+        "санкт-петербург": (59.9343, 30.3351, "Санкт-Петербург"),
+        "спб": (59.9343, 30.3351, "Санкт-Петербург"),
+        "петербург": (59.9343, 30.3351, "Санкт-Петербург"),
+        "казань": (55.7887, 49.1221, "Казань"),
+        "екатеринбург": (56.8389, 60.6057, "Екатеринбург"),
+        "новосибирск": (55.0084, 82.9357, "Новосибирск"),
+        "краснодар": (45.0355, 38.9753, "Краснодар"),
+        "нижний новгород": (56.2965, 43.9361, "Нижний Новгород"),
+        "ростов-на-дону": (47.2357, 39.7015, "Ростов-на-Дону"),
+        "ярославль": (57.6264, 39.8934, "Ярославль"),
+        "самара": (53.2001, 50.15, "Самара"),
+        "уфа": (54.7388, 55.9721, "Уфа"),
+        "красноярск": (56.0153, 92.8932, "Красноярск"),
+        "пермь": (58.0105, 56.2502, "Пермь"),
+        "воронеж": (51.672, 39.1843, "Воронеж"),
+        "волгоград": (48.708, 44.5133, "Волгоград"),
+        "саратов": (51.5406, 46.0086, "Саратов"),
+        "тюмень": (57.1553, 65.5339, "Тюмень"),
+        "тольятти": (53.5303, 49.3461, "Тольятти"),
+        "омск": (54.9885, 73.3242, "Омск"),
+        "челябинск": (55.1644, 61.4368, "Челябинск"),
+    }
+    
+    # Сначала проверяем в известном списке
+    city_lower = city.lower().strip()
+    if city_lower in KNOWN_CITIES:
+        lat, lon, name = KNOWN_CITIES[city_lower]
+        print(f"[geocode_city] Найдён в списке: {name} ({lat}, {lon})")
+        return lat, lon, name
+    
+    # Если не нашли - пробуем Nominatim
     url = "https://nominatim.openstreetmap.org/search"
     params = {"q": city, "format": "json", "limit": 1, "countrycodes": "ru",
               "accept-language": "ru"}
     try:
+        print(f"[geocode_city] Запрос к Nominatim: {city}")
         async with session.get(url, params=params,
                                headers={"User-Agent": "MagnitDiscountBot/1.0 (Telegram bot)"},
-                               timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                               timeout=aiohttp.ClientTimeout(total=60)) as resp:
+            print(f"[geocode_city] HTTP статус: {resp.status}")
             if resp.status != 200:
+                print(f"[geocode_city] Ошибка HTTP {resp.status}")
                 return None
             data = await resp.json(content_type=None)
             if not data:
+                print(f"[geocode_city] Пустой ответ от Nominatim")
                 return None
             d = data[0]
             name = d.get("name") or city
-            return float(d["lat"]), float(d["lon"]), name
-    except Exception:
+            lat, lon = float(d["lat"]), float(d["lon"])
+            print(f"[geocode_city] Nominatim вернул: {name} ({lat}, {lon})")
+            return lat, lon, name
+    except Exception as e:
+        print(f"[geocode_city] Исключение: {type(e).__name__}: {e}")
         return None
