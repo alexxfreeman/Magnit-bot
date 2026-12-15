@@ -2,15 +2,18 @@
 Telegram-бот: поиск товаров и скидок в «Магните» рядом.
 Управление через inline-кнопки, FSM, избранное и список покупок.
 
-Новое:
-  • Категории: вместо «вино / крепкий алкоголь / пиво» — одна категория «алкоголь».
-  • Карта: бот сам РИСУЕТ карту (PNG) со всеми магазинами-номерами и вашей точкой,
-    а не кидает ссылку на один маркер в «средних координатах».
-  • Геолокация: кнопка «📍 Геолокация» прямо в главном меню — можно отправить точку
-    и сохранить её под своим именем («Дом», «Работа», «Дача»…), переключаться и удалять.
+Возможности:
+  • Категории: одна категория «алкоголь» (без разбивки на вино/пиво/крепкий).
+  • Карта: ОДНА PNG-карта со ВСЕМИ магазинами из списка — нумерованные пины
+    и ценник у каждого (красный = скидка), синяя точка — вы.
+    Плюс кнопка «Все точки на Яндекс.Картах» (интерактивно, все сразу).
+  • Геолокация: кнопка «📍 Геолокация» в главном меню; точку можно сохранить
+    под своим именем («Дом», «Работа»…), переключаться между точками, удалять.
+  • Статистика для админа: /stats или кнопка «📊 Статистика» (ADMIN_ID в .env).
 
-Запуск: BOT_TOKEN=... python bot.py
-Зависимости: pip install staticmap  (рисование карты; без него работает fallback со ссылками)
+Запуск: BOT_TOKEN=... ADMIN_ID=ваш_tg_id python bot.py
+Зависимости: pip install staticmap  (Pillow подтянется сам)
+Шрифт DejaVuSans-Bold.ttf рядом с bot.py — чтобы ценники рисовались красиво.
 На Render: health-сервер поднимается на PORT.
 """
 from __future__ import annotations
@@ -22,6 +25,8 @@ import json
 import logging
 import os
 import re
+import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import aiohttp
@@ -61,6 +66,7 @@ log = logging.getLogger("magnit-bot")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 DATA_FILE = Path(os.getenv("DATA_FILE", str(Path(__file__).parent / "users.json")))
+STATS_FILE = Path(os.getenv("STATS_FILE", str(DATA_FILE.with_name("stats.json"))))
 DEFAULT_CITY = ("Москва", 55.7558, 37.6173)
 DEFAULT_RADIUS = 3.0
 MAX_RESULTS = 12
@@ -68,6 +74,21 @@ PAGE_SIZE = 15
 WATCH_INTERVAL_MIN = int(os.getenv("WATCH_INTERVAL_MIN", "180"))
 MAP_MAX_MARKERS = 40          # сколько магазинов рисуем на одной карте
 TILE_HEADERS = {"User-Agent": "magnit-deals-tg-bot/1.0"}
+PROCESS_START = time.time()
+
+
+def _parse_admins() -> set[int]:
+    """ADMIN_ID=123 или ADMIN_IDS=123,456 — кому доступна статистика."""
+    raw = os.getenv("ADMIN_IDS", os.getenv("ADMIN_ID", ""))
+    return {int(p) for p in re.split(r"[,\s;]+", raw.strip()) if p.isdigit()}
+
+
+ADMIN_IDS = _parse_admins()
+
+
+def is_admin(uid: int) -> bool:
+    return uid in ADMIN_IDS
+
 
 router = Router()
 users: dict[str, dict] = {}
@@ -80,7 +101,7 @@ _pc = 0
 POPULAR_CITIES = ["Москва", "Санкт-Петербург", "Казань", "Екатеринбург",
                   "Новосибирск", "Краснодар", "Нижний Новгород", "Ростов-на-Дону"]
 
-# ИСПРАВЛЕНО: вино / крепкий алкоголь / пиво объединены в одну категорию «алкоголь»
+# Одна категория «алкоголь» вместо вино / крепкий алкоголь / пиво
 CATEGORIES = [
     "кофе", "молоко", "сыр", "шоколад", "чай", "печенье",
     "сок", "масло сливочное", "курица", "яйца",
@@ -108,9 +129,45 @@ def load_users():
             users = json.loads(DATA_FILE.read_text(encoding="utf-8"))
         except Exception:
             users = {}
+    # старые пользователи: не считаем их «новыми» при первом апдейте
+    for u in users.values():
+        u.setdefault("created", 0)
+        u.setdefault("last_seen", 0)
+
+
+# ---------------- статистика: хранилище ----------------
+
+stats: dict = {"days": {}, "queries": {}}
+
+
+def load_stats():
+    global stats
+    if STATS_FILE.exists():
+        try:
+            stats = json.loads(STATS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            stats = {"days": {}, "queries": {}}
+    stats.setdefault("days", {})
+    stats.setdefault("queries", {})
+    # храним не больше 120 дней
+    if len(stats["days"]) > 120:
+        keep = sorted(stats["days"])[-120:]
+        stats["days"] = {k: stats["days"][k] for k in keep}
+
+
+def _today() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def day_stats(day: str | None = None) -> dict:
+    return stats["days"].setdefault(day or _today(), {
+        "active": [], "new_users": 0,
+        "searches": 0, "maps": 0, "places": 0, "favs": 0, "lists": 0,
+    })
 
 
 _save_task: asyncio.Task | None = None
+_stats_save_task: asyncio.Task | None = None
 
 
 async def _save_soon():
@@ -121,11 +178,26 @@ async def _save_soon():
         log.warning("save_users failed: %s", e)
 
 
+async def _stats_save_soon():
+    await asyncio.sleep(1.5)
+    try:
+        STATS_FILE.write_text(json.dumps(stats, ensure_ascii=False), encoding="utf-8")
+    except Exception as e:
+        log.warning("save_stats failed: %s", e)
+
+
 def save_users():
     global _save_task
     if _save_task and not _save_task.done():
         _save_task.cancel()
     _save_task = asyncio.create_task(_save_soon())
+
+
+def save_stats():
+    global _stats_save_task
+    if _stats_save_task and not _stats_save_task.done():
+        _stats_save_task.cancel()
+    _stats_save_task = asyncio.create_task(_stats_save_soon())
 
 
 def get_user(uid: int) -> dict:
@@ -141,10 +213,50 @@ def get_user(uid: int) -> dict:
     u.setdefault("list", [])
     u.setdefault("watch", True)
     u.setdefault("seen", {})
-    # НОВОЕ: сохранённые точки
     u.setdefault("places", [])     # [{"name","lat","lon","city"}, ...]
     u.setdefault("place", None)    # имя активной точки
     return u
+
+
+# ---------------- статистика: учёт событий ----------------
+
+def track(uid: int, event: str, term: str | None = None):
+    """Счётчик события: у пользователя + за день (+ топ запросов)."""
+    u = get_user(uid)
+    st = u.setdefault("stats", {})
+    st[event] = st.get(event, 0) + 1
+    d = day_stats()
+    d[event] = d.get(event, 0) + 1
+    if term:
+        t = term.strip().lower()[:40]
+        if t and not t.isdigit():
+            qs = stats["queries"]
+            qs[t] = qs.get(t, 0) + 1
+            if len(qs) > 300:
+                stats["queries"] = dict(sorted(qs.items(), key=lambda kv: -kv[1])[:200])
+    save_users()
+    save_stats()
+
+
+@router.update.outer_middleware()
+async def activity_middleware(handler, event, data):
+    """Отмечает активность: новые пользователи, last_seen, DAU."""
+    fu = data.get("event_from_user")
+    if fu is not None and not fu.is_bot:
+        u = get_user(fu.id)
+        now = time.time()
+        if "created" not in u:
+            u["created"] = now
+            day_stats()["new_users"] += 1
+            save_users()
+            save_stats()
+        u["last_seen"] = now
+        d = day_stats()
+        sid = str(fu.id)
+        if sid not in d["active"]:
+            d["active"].append(sid)
+            save_stats()
+    return await handler(event, data)
 
 
 # ---------------- утилиты ----------------
@@ -254,7 +366,9 @@ def _pin_font(size: int):
     if size in _FONT_CACHE:
         return _FONT_CACHE[size]
     font = None
-    for path in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    local = str(Path(__file__).parent / "DejaVuSans-Bold.ttf")
+    for path in (local,
+                 "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
                  "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
                  "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
                  "/Library/Fonts/Arial Bold.ttf",
@@ -287,51 +401,105 @@ def make_pin(n: int):
     return img
 
 
-def render_stores_map(stores: list[Store], ulat: float, ulon: float):
+def make_store_marker(n: int, price: float, discounted: bool):
+    """Пин с номером магазина + белый ценник справа (красный, если скидка)."""
+    pin = make_pin(n)
+    txt = f"{price:.0f} ₽"
+    font = _pin_font(17)
+    probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    bb = probe.textbbox((0, 0), txt, font=font)
+    tw, th = bb[2] - bb[0], bb[3] - bb[1]
+    pad = 6
+    lw, lh = tw + pad * 2, th + pad * 2
+    W, H = 44 + lw, 56
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    img.paste(pin, (0, 2), pin)
+    lx, ly = 42, max(0, 20 - lh // 2)
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([lx, ly, lx + lw, ly + lh], radius=6,
+                        fill=(255, 255, 255, 240), outline=(110, 110, 110, 255), width=1)
+    color = (200, 30, 30, 255) if discounted else (25, 25, 25, 255)
+    d.text((lx + pad - bb[0], ly + pad - bb[1]), txt, font=font, fill=color)
+    return img
+
+
+def _new_static_map(width: int, height: int):
+    """StaticMap с параметрами под обе версии библиотеки (0.5.x и 0.6+)."""
+    params = inspect.signature(StaticMap.__init__).parameters
+    kw: dict = {"headers": TILE_HEADERS}
+    url = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+    if "url_template" in params:      # staticmap >= 0.6
+        kw["url_template"] = url
+    elif "url_format" in params:      # staticmap 0.5.x
+        kw["url_format"] = url
+    if "zoom_max" in params:
+        kw["zoom_max"] = 18
+    if "padding_x" in params:
+        kw["padding_x"], kw["padding_y"] = 60, 60
+    return StaticMap(width, height, **kw)
+
+
+def render_stores_map(res: list[tuple[Store, Product]], ulat: float, ulon: float):
     """
-    Рисует PNG: все магазины — нумерованные красные пины,
-    пользователь — синяя точка. Zoom подбирается автоматически.
+    ОДНА карта со ВСЕМИ магазинами из списка:
+    нумерованный пин + ценник у каждого, синяя точка — пользователь.
+    Zoom подбирается автоматически под все точки.
     """
-    m = StaticMap(1000, 750,
-                  url_format="https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-                  headers=TILE_HEADERS, zoom_max=18)
-    shown = stores[:MAP_MAX_MARKERS]
-    for i, s in enumerate(shown, 1):
-        m.add_marker(IconMarker((s.lon, s.lat), make_pin(i), 20, 50))
+    m = _new_static_map(1100, 800)
+    shown = res[:MAP_MAX_MARKERS]
+    keep_alive = []  # потоки должны жить до конца render()
+    for i, (s, p) in enumerate(shown, 1):
+        marker = make_store_marker(i, p.price, p.has_discount)
+        bio = io.BytesIO()
+        marker.save(bio, format="PNG")
+        bio.seek(0)
+        keep_alive.append(bio)
+        m.add_marker(IconMarker((s.lon, s.lat), bio, 20, 52))
     # синяя точка — пользователь
     m.add_marker(CircleMarker((ulon, ulat), "#ffffff", 18))
     m.add_marker(CircleMarker((ulon, ulat), "#1a73e8", 12))
     return m.render()
 
 
-def map_caption(stores: list[Store]) -> str:
-    """Подпись к карте: номера совпадают с пинами."""
-    lines = [f"🗺 <b>Магазины на карте</b> ({len(stores)}) · 🔵 — вы\n"]
-    for i, s in enumerate(stores[:15], 1):
-        lines.append(f"{i}. {esc(short(s.address, 34))} · {s.distance_km:.1f} км")
-    if len(stores) > 15:
-        lines.append(f"…и ещё {len(stores) - 15}")
-    if len(stores) > MAP_MAX_MARKERS:
-        lines.append(f"\nНа карте показаны ближайшие {MAP_MAX_MARKERS}.")
-    lines.append("\nНомера пинов = номера в списке выше.")
+def map_caption(res: list[tuple[Store, Product]]) -> str:
+    """Подпись к карте: номера и цены совпадают с пинами."""
+    lines = [f"🗺 <b>Все магазины на одной карте</b> ({len(res)}) · 🔵 — вы\n"]
+    for i, (s, p) in enumerate(res[:12], 1):
+        price = f"{p.price:.0f}₽" + (f" −{p.discount}%" if p.has_discount else "")
+        lines.append(f"{i}. {esc(short(s.address, 30))} · <b>{price}</b> · {s.distance_km:.1f} км")
+    if len(res) > 12:
+        lines.append(f"…и ещё {len(res) - 12}")
+    if len(res) > MAP_MAX_MARKERS:
+        lines.append(f"На карте показаны ближайшие {MAP_MAX_MARKERS}.")
+    lines.append("\nКрасный ценник = товар со скидкой. Номера = список выше.")
     return "\n".join(lines)[:1024]
 
 
-async def send_stores_map(target: Message, stores: list[Store], u: dict):
-    """Отправляет нарисованную карту; при ошибке — fallback со ссылками на точки."""
+def yandex_all_url(res: list[tuple[Store, Product]]) -> str:
+    """Интерактивная карта со ВСЕМИ точками сразу (Яндекс.Карты, параметр pt)."""
+    pts = "~".join(f"{s.lon:.6f},{s.lat:.6f},pm2rdm" for s, _ in res[:40])
+    return f"https://yandex.ru/maps/?pt={pts}&z=13&l=map"
+
+
+async def send_stores_map(target: Message, res: list[tuple[Store, Product]], u: dict):
+    """Одна PNG-карта со всеми магазинами и ценами; fallback — Яндекс.Карты со всеми точками."""
     if HAS_STATICMAP:
         wait = None
         try:
-            wait = await target.answer("🗺 Рисую карту…")
+            wait = await target.answer("🗺 Рисую карту со всеми магазинами и ценами…")
             loop = asyncio.get_running_loop()
             img = await asyncio.wait_for(
-                loop.run_in_executor(None, render_stores_map, stores, u["lat"], u["lon"]),
+                loop.run_in_executor(None, render_stores_map, res, u["lat"], u["lon"]),
                 timeout=60,
             )
             buf = io.BytesIO()
             img.save(buf, format="PNG")
             buf.seek(0)
-            await target.answer_photo(buf, caption=map_caption(stores))
+            await target.answer_photo(
+                buf, caption=map_caption(res),
+                reply_markup=kb([[InlineKeyboardButton(
+                    text="🧭 Открыть все точки на Яндекс.Картах", url=yandex_all_url(res))]]),
+            )
             if wait:
                 try:
                     await wait.delete()
@@ -345,13 +513,19 @@ async def send_stores_map(target: Message, stores: list[Store], u: dict):
                     await wait.delete()
                 except Exception:
                     pass
-    # fallback: ссылки на конкретные магазины (не «средняя точка»!)
-    lines = [f"🗺 <b>Магазины рядом</b> ({len(stores)}) — нажмите на адрес, чтобы открыть точку на карте:\n"]
-    for i, s in enumerate(stores[:10], 1):
-        lines.append(f'{i}. <a href="{store_map_url(s)}">{esc(short(s.address, 45))}</a> · {s.distance_km:.1f} км')
-    if len(stores) > 10:
-        lines.append(f"…и ещё {len(stores) - 10}")
-    await target.answer("\n".join(lines), disable_web_page_preview=True)
+    # fallback: ВСЕ точки на одной интерактивной карте + список с ценами
+    lines = [f"🗺 <b>Все магазины ({len(res)})</b> — кнопка ниже откроет их ВСЕ на одной карте:\n"]
+    for i, (s, p) in enumerate(res[:10], 1):
+        price = f"{p.price:.0f}₽" + (f" −{p.discount}%" if p.has_discount else "")
+        lines.append(f'{i}. <a href="{store_map_url(s)}">{esc(short(s.address, 38))}</a> · '
+                     f'<b>{price}</b> · {s.distance_km:.1f} км')
+    if len(res) > 10:
+        lines.append(f"…и ещё {len(res) - 10}")
+    await target.answer(
+        "\n".join(lines), disable_web_page_preview=True,
+        reply_markup=kb([[InlineKeyboardButton(
+            text="🧭 Все точки на Яндекс.Картах", url=yandex_all_url(res))]]),
+    )
 
 
 # ---------------- геолокация / сохранённые точки ----------------
@@ -410,7 +584,6 @@ def activate_place(u: dict, name: str):
     u["city"] = p.get("city") or p["name"]
 
 
-
 # ---------------- главное меню ----------------
 
 def loc_line(u: dict) -> str:
@@ -428,16 +601,18 @@ def menu_text(u: dict) -> str:
             f"Или просто напишите название товара.")
 
 
-def menu_kb(u: dict) -> InlineKeyboardMarkup:
-    return kb([
+def menu_kb(u: dict, uid: int | None = None) -> InlineKeyboardMarkup:
+    rows = [
         [btn("🔎 Найти товар", "menu:search")],
         [btn("🔥 Скидки рядом", "menu:deals")],
         [btn(f"⭐ Избранное ({len(u['fav'])})", "fav:list"),
          btn(f"🛒 Список ({len(u['list'])})", "list:view")],
-        # НОВОЕ: геолокация видна прямо в главном меню
         [btn("📍 Геолокация", "pl:list"), btn("⚙️ Настройки", "set:main")],
         [btn("ℹ️ Помощь", "menu:help")],
-    ])
+    ]
+    if uid is not None and is_admin(uid):
+        rows.append([btn("📊 Статистика", "adm:stats")])
+    return kb(rows)
 
 
 def reply_kb() -> ReplyKeyboardMarkup:
@@ -449,7 +624,7 @@ def reply_kb() -> ReplyKeyboardMarkup:
 
 
 async def show_menu(m: Message, u: dict):
-    await m.answer(menu_text(u), reply_markup=menu_kb(u))
+    await m.answer(menu_text(u), reply_markup=menu_kb(u, m.from_user.id))
 
 
 # ---------------- рендер результата ----------------
@@ -557,6 +732,7 @@ async def run_availability(target: Message, uid: int, term: str, od: bool, edit:
 async def handle_query(m: Message, term: str, od: bool | None = None):
     u = get_user(m.from_user.id)
     od = u["only_discount"] if od is None else od
+    track(m.from_user.id, "searches", term=term)
     if term.isdigit():
         await run_availability(m, m.from_user.id, term, od, edit=False)
         return
@@ -593,7 +769,6 @@ async def cmd_start(m: Message, state: FSMContext):
     u = get_user(m.from_user.id)
     await m.answer("Привет! 👋 Всё управление — кнопками.", reply_markup=reply_kb())
     await show_menu(m, u)
-    # НОВОЕ: у нового пользователя нет своей точки — сразу предлагаем
     if not u["places"] and u["city"] == DEFAULT_CITY[0] and abs(u["lat"] - DEFAULT_CITY[1]) < 1e-6:
         await m.answer("💡 Совет: нажмите <b>📍 Геолокация</b> в меню и пришлите свою точку — "
                        "поиск будет по магазинам рядом с вами, а не по центру Москвы.",
@@ -612,7 +787,7 @@ async def cb_menu(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     await cb.answer()
     u = get_user(cb.from_user.id)
-    await safe_edit(cb.message, menu_text(u), menu_kb(u))
+    await safe_edit(cb.message, menu_text(u), menu_kb(u, cb.from_user.id))
 
 
 @router.callback_query(F.data == "menu:help")
@@ -623,8 +798,8 @@ async def cb_help(cb: CallbackQuery):
            "• 🔥 <b>Скидки рядом</b> — категории или свой запрос\n"
            "• 📍 <b>Геолокация</b> — пришлите свою точку и сохраните её под именем "
            "(«Дом», «Работа»…); между точками можно переключаться\n"
-           "• 🗺 <b>Карта</b> — в результатах есть кнопка «Все магазины на карте»: "
-           "пришлю картинку с нумерованными точками\n"
+           "• 🗺 <b>Карта</b> — в результатах кнопка «Все магазины на карте»: "
+           "одна картинка со всеми точками и ценами\n"
            "• ⭐ <b>Избранное</b> — сохранённые товары и уведомления о снижении цены\n"
            "• 🛒 <b>Список покупок</b> — проверка всего списка разом\n"
            "• ⚙️ <b>Настройки</b> — город, радиус, сортировка\n\n"
@@ -722,7 +897,6 @@ async def cb_place_add(cb: CallbackQuery, state: FSMContext):
         "После этого спрошу, как назвать место — например «Дом» или «Работа».",
         kb([[btn("✖️ Отмена", "pl:cancel")]]),
     )
-    # на всякий случай показываем клавиатуру с кнопкой геолокации
     try:
         await cb.message.answer("👇 Кнопка геолокации здесь", reply_markup=reply_kb())
     except Exception:
@@ -734,7 +908,7 @@ async def cb_place_cancel(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     await cb.answer("Отменено")
     u = get_user(cb.from_user.id)
-    await safe_edit(cb.message, menu_text(u), menu_kb(u))
+    await safe_edit(cb.message, menu_text(u), menu_kb(u, cb.from_user.id))
 
 
 @router.message(StateFilter(S.place_geo), F.text)
@@ -778,6 +952,7 @@ async def _finish_place(uid: int, name: str, state: FSMContext, msg: Message, ed
         return
     wait = await msg.answer("💾 Сохраняю…")
     final_name = await save_place(u, name or "Моя точка", lat, lon)
+    track(uid, "places")
     try:
         await wait.delete()
     except Exception:
@@ -788,7 +963,7 @@ async def _finish_place(uid: int, name: str, state: FSMContext, msg: Message, ed
         await safe_edit(msg, text, kb([[btn("📍 Геолокация", "pl:list")], [btn("🏠 Меню", "menu:main")]]))
     else:
         await msg.answer(text, reply_markup=reply_kb())
-        await msg.answer(menu_text(u), reply_markup=menu_kb(u))
+        await msg.answer(menu_text(u), reply_markup=menu_kb(u, uid))
 
 
 @router.callback_query(F.data.startswith("pl:sel:"))
@@ -801,7 +976,7 @@ async def cb_place_sel(cb: CallbackQuery):
         await cb.answer(f"Включено: {u['places'][i]['name']}")
     else:
         await cb.answer("Устарело 🙏")
-    await cb_places(cb)  # перерисуем экран
+    await cb_places(cb)
 
 
 @router.callback_query(F.data.startswith("pl:del:"))
@@ -974,7 +1149,7 @@ async def cb_again(cb: CallbackQuery):
     await run_availability(cb.message, cb.from_user.id, q["term"], q["od"], edit=True)
 
 
-# ИСПРАВЛЕНО: карта — рисуем PNG со ВСЕМИ магазинами (нумерованные пины + ваша точка)
+# Карта: ОДНА картинка со всеми магазинами и ценами
 @router.callback_query(F.data.startswith("map:"))
 async def cb_map(cb: CallbackQuery):
     q = Q.get(cb.data.split(":", 1)[1])
@@ -983,11 +1158,12 @@ async def cb_map(cb: CallbackQuery):
     if not q or "res" not in q:
         await cb.message.answer("😔 Данные устарели, повторите поиск.")
         return
-    stores = [s for s, _ in q["res"]]
-    if not stores:
+    res = q["res"]
+    if not res:
         await cb.message.answer("😔 Нет магазинов для показа.")
         return
-    await send_stores_map(cb.message, stores, u)
+    track(cb.from_user.id, "maps")
+    await send_stores_map(cb.message, res, u)
 
 
 @router.callback_query(F.data.startswith("all:"))
@@ -1019,6 +1195,7 @@ async def cb_fav_add(cb: CallbackQuery):
         await cb.answer("Убрано из избранного")
     else:
         u["fav"].append({"id": pid, "name": name})
+        track(cb.from_user.id, "favs")
         await cb.answer("⭐ Добавлено в избранное")
     save_users()
     if "res" in q:
@@ -1093,6 +1270,7 @@ async def cb_list_add(cb: CallbackQuery):
         await cb.answer("Убрано из списка")
     else:
         u["list"].append({"id": pid, "name": name})
+        track(cb.from_user.id, "lists")
         await cb.answer("🛒 Добавлено в список")
     save_users()
     if "res" in q:
@@ -1144,6 +1322,7 @@ async def on_list_add(m: Message, state: FSMContext):
     p = prods[0]
     if not in_list(u, p.id):
         u["list"].append({"id": p.id, "name": p.name})
+        track(m.from_user.id, "lists")
         save_users()
     await safe_edit(msg, f"✅ Добавлено: <b>{esc(p.name)}</b>",
                     kb([[btn("➕ Ещё", "list:new")], [btn("🛒 К списку", "list:view")]]))
@@ -1203,10 +1382,122 @@ async def cb_list_check(cb: CallbackQuery):
         if miss:
             lines.append("    Нет: " + esc(", ".join(short(m, 22) for m in miss[:4])))
         lines.append("")
-    lines.append("")
     await safe_edit(cb.message, "\n".join(lines),
                     kb([[btn("🔄 Обновить", "list:check")], [btn("🛒 К списку", "list:view")],
                         [btn("◀️ Меню", "menu:main")]]))
+
+
+# ---------------- статистика (только админ) ----------------
+
+def _fmt_seen(ts: float | int | None) -> str:
+    if not ts:
+        return "—"
+    return datetime.fromtimestamp(ts).strftime("%d.%m %H:%M")
+
+
+def _days_since(n: int) -> str:
+    return (datetime.now() - timedelta(days=n - 1)).strftime("%Y-%m-%d")
+
+
+def stats_text() -> str:
+    days = stats["days"]
+    d = days.get(_today(), {})
+    cutoff = _days_since(7)
+
+    def sum7(key: str) -> int:
+        return sum(v.get(key, 0) for k, v in days.items() if k >= cutoff)
+
+    active7: set[str] = set()
+    new7 = 0
+    for k, v in days.items():
+        if k >= cutoff:
+            active7.update(v.get("active", []))
+            new7 += v.get("new_users", 0)
+
+    def total(key: str) -> int:
+        return sum(v.get(key, 0) for v in days.values())
+
+    favs = sum(len(u.get("fav", [])) for u in users.values())
+    lists = sum(len(u.get("list", [])) for u in users.values())
+    places = sum(len(u.get("places", [])) for u in users.values())
+
+    up = int(time.time() - PROCESS_START)
+    up_str = f"{up // 86400}д {(up % 86400) // 3600}ч {(up % 3600) // 60}м"
+
+    lines = [
+        "📊 <b>Статистика бота</b>",
+        "",
+        f"👥 Пользователей всего: <b>{len(users)}</b>",
+        f"    новых: сегодня {d.get('new_users', 0)} · за 7 дн {new7}",
+        f"🟢 Активных: сегодня <b>{len(d.get('active', []))}</b> · за 7 дн <b>{len(active7)}</b>",
+        "",
+        f"🔎 Поисков: сегодня <b>{d.get('searches', 0)}</b> · 7 дн {sum7('searches')} · всего {total('searches')}",
+        f"🗺 Карт: сегодня {d.get('maps', 0)} · всего {total('maps')}",
+        f"📍 Мест сохранено: сегодня {d.get('places', 0)} · всего {total('places')} (сейчас {places})",
+        f"⭐ Добавлений в избранное: {total('favs')} (хранится {favs})",
+        f"🛒 Добавлений в списки: {total('lists')} (хранится {lists})",
+        "",
+        f"⏱ Аптайм: {up_str} · дней в базе: {len(days)}",
+    ]
+    top_q = sorted(stats["queries"].items(), key=lambda kv: -kv[1])[:5]
+    if top_q:
+        lines.append("\n🔥 <b>Топ запросов:</b>")
+        for q, c in top_q:
+            lines.append(f"• {esc(q)} — {c}")
+    return "\n".join(lines)
+
+
+def stats_users_text() -> str:
+    ranked = sorted(users.items(),
+                    key=lambda kv: -kv[1].get("stats", {}).get("searches", 0))[:10]
+    lines = ["👥 <b>Топ-10 пользователей</b> (по поискам)\n"]
+    for uid, u in ranked:
+        st = u.get("stats", {})
+        loc = u.get("place") or u.get("city", "—")
+        lines.append(f"<code>{uid}</code> · 🔎{st.get('searches', 0)} 🗺{st.get('maps', 0)} "
+                     f"· {esc(short(loc, 16))} · был(а): {_fmt_seen(u.get('last_seen'))}")
+    lines.append("\nID можно скопировать (моноширинный текст).")
+    return "\n".join(lines)
+
+
+def stats_kb() -> InlineKeyboardMarkup:
+    return kb([
+        [btn("👥 Пользователи", "adm:users"), btn("🔄 Обновить", "adm:stats")],
+        [btn("◀️ Меню", "menu:main")],
+    ])
+
+
+@router.message(Command("id"))
+async def cmd_id(m: Message):
+    """Показывает свой Telegram ID — нужен для настройки ADMIN_ID."""
+    await m.answer(f"🪪 Ваш Telegram ID: <code>{m.from_user.id}</code>\n"
+                   f"Чтобы получать статистику, добавьте в .env: <code>ADMIN_ID={m.from_user.id}</code>")
+
+
+@router.message(Command("stats"))
+async def cmd_stats(m: Message):
+    if not is_admin(m.from_user.id):
+        return
+    await m.answer(stats_text(), reply_markup=stats_kb())
+
+
+@router.callback_query(F.data == "adm:stats")
+async def cb_adm_stats(cb: CallbackQuery):
+    if not is_admin(cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    await cb.answer()
+    await safe_edit(cb.message, stats_text(), stats_kb())
+
+
+@router.callback_query(F.data == "adm:users")
+async def cb_adm_users(cb: CallbackQuery):
+    if not is_admin(cb.from_user.id):
+        await cb.answer("Только для админа", show_alert=True)
+        return
+    await cb.answer()
+    await safe_edit(cb.message, stats_users_text(),
+                    kb([[btn("📊 К статистике", "adm:stats")], [btn("◀️ Меню", "menu:main")]]))
 
 
 # ---------------- свободный текст = поиск ----------------
@@ -1278,7 +1569,12 @@ async def main():
         raise SystemExit("BOT_TOKEN не задан!")
     if not HAS_STATICMAP:
         log.warning("staticmap не установлен — карта будет ссылками. pip install staticmap")
+    if not ADMIN_IDS:
+        log.warning("ADMIN_ID не задан — статистика (/stats) никому не доступна")
+    else:
+        log.info("Admins: %s", sorted(ADMIN_IDS))
     load_users()
+    load_stats()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     dp.include_router(router)
