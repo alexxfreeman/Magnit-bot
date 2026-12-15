@@ -48,6 +48,7 @@ DATA_FILE = Path(os.getenv("DATA_FILE", str(Path(__file__).parent / "users.json"
 DEFAULT_CITY = ("Москва", 55.7558, 37.6173)
 DEFAULT_RADIUS = 3.0
 MAX_RESULTS = 12
+PAGE_SIZE = 15
 WATCH_INTERVAL_MIN = int(os.getenv("WATCH_INTERVAL_MIN", "180"))
 
 router = Router()
@@ -60,8 +61,14 @@ _pc = 0
 
 POPULAR_CITIES = ["Москва", "Санкт-Петербург", "Казань", "Екатеринбург",
                   "Новосибирск", "Краснодар", "Нижний Новгород", "Ростов-на-Дону"]
-CATEGORIES = ["кофе", "молоко", "сыр", "шоколад", "чай", "печенье",
-              "сок", "масло сливочное", "курица", "яйца"]
+
+# ИЗМЕНЕНИЕ 1: Добавлен алкоголь
+CATEGORIES = [
+    "кофе", "молоко", "сыр", "шоколад", "чай", "печенье",
+    "сок", "масло сливочное", "курица", "яйца",
+    "крепкий алкоголь", "пиво", "вино",
+]
+
 RADII = [1, 3, 5, 10, 15, 30]
 SORTS = {"discount": "🔥 скидка", "price": "💰 цена", "distance": "📏 ближе"}
 
@@ -165,6 +172,14 @@ async def safe_edit(msg: Message, text: str, markup: InlineKeyboardMarkup | None
             pass
 
 
+async def safe_answer(msg: Message, text: str, markup: InlineKeyboardMarkup | None = None):
+    """Отправить новое сообщение (для длинных списков)."""
+    try:
+        await msg.answer(text[:4000], reply_markup=markup, disable_web_page_preview=True)
+    except Exception:
+        pass
+
+
 def fmt_price(p: Product) -> str:
     if p.has_discount and p.old_price:
         return f"🔥 <b>{p.price:.2f} ₽</b> <s>{p.old_price:.2f} ₽</s> −{p.discount}%"
@@ -210,6 +225,22 @@ def in_list(u: dict, pid: str) -> bool:
     return any(x["id"] == pid for x in u["list"])
 
 
+# ИЗМЕНЕНИЕ 3: Формирование ссылки на OpenStreetMap для магазина
+def store_map_url(s: Store) -> str:
+    return f"https://www.openstreetmap.org/?mlat={s.lat}&mlon={s.lon}&zoom=17&layers=M"
+
+
+def all_stores_map_url(stores: list[Store]) -> str:
+    """Ссылка на карту с центром на среднем значении координат всех магазинов."""
+    if not stores:
+        return "https://www.openstreetmap.org/"
+    avg_lat = sum(s.lat for s in stores) / len(stores)
+    avg_lon = sum(s.lon for s in stores) / len(stores)
+    # Zoom зависит от количества магазинов
+    zoom = 14 if len(stores) > 5 else 15
+    return f"https://www.openstreetmap.org/?mlat={avg_lat}&mlon={avg_lon}&zoom={zoom}&layers=M"
+
+
 # ---------------- главное меню ----------------
 
 def menu_text(u: dict) -> str:
@@ -245,32 +276,81 @@ async def show_menu(m: Message, u: dict):
 # ---------------- рендер результата ----------------
 
 def render_result(u: dict, term: str, stores_n: int,
-                  res: list[tuple[Store, Product]], od: bool) -> tuple[str, InlineKeyboardMarkup, str | None]:
+                  res: list[tuple[Store, Product]], od: bool,
+                  page: int = 0) -> tuple[str, InlineKeyboardMarkup, str | None]:
+    """
+    Рендерит результаты поиска.
+    page=0 — первые MAX_RESULTS, page=1 — следующие PAGE_SIZE, и т.д.
+    """
     sort_results(res, u["sort"])
-    shown = res[:MAX_RESULTS]
-    first = shown[0][1]
+
+    # Пагинация
+    if page == 0:
+        shown = res[:MAX_RESULTS]
+    else:
+        start = MAX_RESULTS + (page - 1) * PAGE_SIZE
+        shown = res[start:start + PAGE_SIZE]
+
+    first = res[0][1] if res else None
+    if not first:
+        return "😔 Нет результатов.", kb([[btn("◀️ Меню", "menu:main")]]), None
+
     lines = [f"🛒 <b>{esc(first.name)}</b>"]
     if first.url:
         lines.append(f'<a href="{first.url}">Карточка на magnit.ru</a>')
-    lines.append(f"Найдено в <b>{len(res)}</b> магазинах (проверено {stores_n}, показано {len(shown)})")
+
+    total = len(res)
+    if page == 0:
+        lines.append(f"Найдено в <b>{total}</b> магазинах (проверено {stores_n}, показано {len(shown)})")
+    else:
+        lines.append(f"Магазины {start + 1}–{start + len(shown)} из <b>{total}</b>")
+
     lines.append(f"Сортировка: {SORTS[u['sort']]}\n")
+
     for i, (s, p) in enumerate(shown, 1):
         badge = " · " + ", ".join(p.badges[:2]) if p.badges else ""
         end = f" · акция до {esc(p.promo_end[:10])}" if p.promo_end else ""
         lines.append(f"<b>{i}. {esc(s.type_name)}</b> — {esc(s.address)}\n"
                      f"    {fmt_price(p)} · {fmt_stock(p.quantity)} · 📏 {s.distance_km:.1f} км{badge}{end}")
+
     lines.append("\n⚠️ Данные с magnit.ru, касса может отличаться.")
 
-    # сохраняем результат для сортировки без повторного API-запроса
+    # Сохраняем результат для сортировки и пагинации без повторного API-запроса
     qk = new_q(kind="avail", term=term, od=od, pid=first.id, name=first.name,
                res=res, stores_n=stores_n)
-    rows = [
-        [btn("🗺 Показать на карте", f"map:{qk}")],
-        [btn("⭐ В избранное" if not in_fav(u, first.id) else "💔 Убрать из избранного", f"fav:add:{qk}"),
-         btn("🛒 В список" if not in_list(u, first.id) else "➖ Убрать из списка", f"list:add:{qk}")],
-        [btn("↕️ Сортировка", f"sort:{qk}"), btn("🔄 Обновить", f"again:{qk}")],
-        [btn("🔎 Новый поиск", "menu:search"), btn("◀️ Меню", "menu:main")],
-    ]
+
+    rows = []
+
+    # ИЗМЕНЕНИЕ 3: Кнопка карты магазинов (все точки на одной карте)
+    if res:
+        map_url = all_stores_map_url([s for s, _ in res])
+        rows.append([btn("🗺 Все магазины на карте", f"map:{qk}")])
+
+    # Кнопки избранного и списка
+    rows.append([
+        btn("⭐ В избранное" if not in_fav(u, first.id) else "💔 Убрать из избранного", f"fav:add:{qk}"),
+        btn("🛒 В список" if not in_list(u, first.id) else "➖ Убрать из списка", f"list:add:{qk}"),
+    ])
+
+    # Сортировка и обновление
+    rows.append([btn("↕️ Сортировка", f"sort:{qk}"), btn("🔄 Обновить", f"again:{qk}")])
+
+    # ИЗМЕНЕНИЕ 2: Кнопка «Все магазины» если результатов > MAX_RESULTS
+    if total > MAX_RESULTS and page == 0:
+        rows.append([btn(f"📋 Все {total} магазинов", f"all:{qk}:1")])
+    elif page > 0:
+        nav_row = []
+        if page > 1:
+            nav_row.append(btn("◀️ Назад", f"all:{qk}:{page - 1}"))
+        next_start = MAX_RESULTS + page * PAGE_SIZE
+        if next_start < total:
+            nav_row.append(btn("Вперёд ▶️", f"all:{qk}:{page + 1}"))
+        if nav_row:
+            rows.append(nav_row)
+        rows.append([btn("◀️ К первым результатам", f"all:{qk}:0")])
+
+    rows.append([btn("🔎 Новый поиск", "menu:search"), btn("◀️ Меню", "menu:main")])
+
     return "\n".join(lines), kb(rows), first.image
 
 
@@ -302,7 +382,7 @@ async def run_availability(target: Message, uid: int, term: str, od: bool, edit:
                         kb([[btn("⚙️ Увеличить радиус", "set:radius")],
                             [btn("🔎 Новый поиск", "menu:search")], [btn("◀️ Меню", "menu:main")]]))
         return
-    text, markup, _ = render_result(u, term, len(stores), res, od)
+    text, markup, _ = render_result(u, term, len(stores), res, od, page=0)
     await safe_edit(status, text, markup)
 
 
@@ -405,8 +485,11 @@ async def cb_pick(cb: CallbackQuery):
 @router.callback_query(F.data == "menu:deals")
 async def cb_deals(cb: CallbackQuery):
     await cb.answer()
-    rows = [[btn(c.capitalize(), f"deal:{new_pick(c, c, True)}")] for c in CATEGORIES[:8]]
+    rows = [[btn(c.capitalize(), f"deal:{new_pick(c, c, True)}")] for c in CATEGORIES[:9]]
     pairs = [rows[i] + rows[i + 1] for i in range(0, len(rows) - 1, 2)]
+    # Если нечётное количество — последняя кнопка одна
+    if len(rows) % 2 == 1:
+        pairs.append([rows[-1][0]])
     pairs.append([btn("✏️ Свой запрос", "menu:search")])
     pairs.append([btn("◀️ Меню", "menu:main")])
     await safe_edit(cb.message, "🔥 <b>Что ищем со скидкой?</b>", kb(pairs))
@@ -571,7 +654,7 @@ async def cb_sort_res(cb: CallbackQuery):
     save_users()
     await cb.answer("Сортировка: " + SORTS[u["sort"]])
     if q and "res" in q:
-        text, markup, _ = render_result(u, q["term"], q["stores_n"], q["res"], q["od"])
+        text, markup, _ = render_result(u, q["term"], q["stores_n"], q["res"], q["od"], page=0)
         await safe_edit(cb.message, text, markup)
     else:
         await cb_again(cb)
@@ -587,17 +670,38 @@ async def cb_again(cb: CallbackQuery):
     await run_availability(cb.message, cb.from_user.id, q["term"], q["od"], edit=True)
 
 
+# ИЗМЕНЕНИЕ 3: Карта магазинов — открывает OSM со всеми точками
 @router.callback_query(F.data.startswith("map:"))
 async def cb_map(cb: CallbackQuery):
     q = Q.get(cb.data.split(":", 1)[1])
     await cb.answer()
-    if not q:
+    if not q or "res" not in q:
+        return
+    stores = [s for s, _ in q["res"]]
+    if not stores:
+        return
+    url = all_stores_map_url(stores)
+    await cb.message.answer(
+        f"🗺 <b>{len(stores)} магазинов на карте</b>\n\n"
+        f"Нажмите кнопку ниже, чтобы открыть карту:",
+        reply_markup=kb([[InlineKeyboardButton(text="🗺 Открыть карту", url=url)]])
+    )
+
+
+# ИЗМЕНЕНИЕ 2: Пагинация — показать все магазины
+@router.callback_query(F.data.startswith("all:"))
+async def cb_all_stores(cb: CallbackQuery):
+    parts = cb.data.split(":")
+    qk = parts[1]
+    page = int(parts[2])
+    q = Q.get(qk)
+    await cb.answer()
+    if not q or "res" not in q:
+        await safe_edit(cb.message, "Устарело 🙏", kb([[btn("◀️ Меню", "menu:main")]]))
         return
     u = get_user(cb.from_user.id)
-    await cb.message.answer_venue(
-        latitude=u["lat"], longitude=u["lon"],
-        title="Ваша точка поиска", address=f"{u['city']} · {u['radius']:g} км",
-    )
+    text, markup, _ = render_result(u, q["term"], q["stores_n"], q["res"], q["od"], page=page)
+    await safe_edit(cb.message, text, markup)
 
 
 # ---------------- избранное ----------------
@@ -618,7 +722,7 @@ async def cb_fav_add(cb: CallbackQuery):
         await cb.answer("⭐ Добавлено в избранное")
     save_users()
     if "res" in q:
-        text, markup, _ = render_result(u, q["term"], q["stores_n"], q["res"], q["od"])
+        text, markup, _ = render_result(u, q["term"], q["stores_n"], q["res"], q["od"], page=0)
         await safe_edit(cb.message, text, markup)
 
 
@@ -692,7 +796,7 @@ async def cb_list_add(cb: CallbackQuery):
         await cb.answer("🛒 Добавлено в список")
     save_users()
     if "res" in q:
-        text, markup, _ = render_result(u, q["term"], q["stores_n"], q["res"], q["od"])
+        text, markup, _ = render_result(u, q["term"], q["stores_n"], q["res"], q["od"], page=0)
         await safe_edit(cb.message, text, markup)
 
 
