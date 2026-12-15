@@ -44,6 +44,7 @@ from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -496,8 +497,10 @@ async def send_stores_map(target: Message, res: list[tuple[Store, Product]], u: 
             buf = io.BytesIO()
             img.save(buf, format="PNG")
             buf.seek(0)
+            # ВОТ ИСПРАВЛЕНИЕ: оборачиваем BytesIO в BufferedInputFile
+            photo = BufferedInputFile(buf.read(), filename="stores_map.png")
             await target.answer_photo(
-                buf, caption=map_caption(res),
+                photo, caption=map_caption(res),
                 reply_markup=kb([[InlineKeyboardButton(
                     text="🧭 Открыть все точки на Яндекс.Картах", url=yandex_all_url(res))]]),
             )
