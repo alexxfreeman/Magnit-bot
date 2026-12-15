@@ -238,9 +238,9 @@ def track(uid: int, event: str, term: str | None = None):
     save_stats()
 
 
-@router.update.outer_middleware()
 async def activity_middleware(handler, event, data):
-    """Отмечает активность: новые пользователи, last_seen, DAU."""
+    """Отмечает активность: новые пользователи, last_seen, DAU.
+    Регистрируется на Dispatcher в main() (у Router в aiogram 3 нет observer'а update)."""
     fu = data.get("event_from_user")
     if fu is not None and not fu.is_bot:
         u = get_user(fu.id)
@@ -1577,6 +1577,7 @@ async def main():
     load_stats()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
+    dp.update.outer_middleware(activity_middleware)
     dp.include_router(router)
     await run_health_server()
     asyncio.create_task(watch_loop(bot))
