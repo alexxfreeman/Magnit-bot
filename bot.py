@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import html
 import io
+import inspect
 import json
 import logging
 import os
