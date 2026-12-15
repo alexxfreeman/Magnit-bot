@@ -62,7 +62,7 @@ _pc = 0
 POPULAR_CITIES = ["Москва", "Санкт-Петербург", "Казань", "Екатеринбург",
                   "Новосибирск", "Краснодар", "Нижний Новгород", "Ростов-на-Дону"]
 
-# ИЗМЕНЕНИЕ 1: Добавлен алкоголь
+# ИСПРАВЛЕНО: все 13 категорий
 CATEGORIES = [
     "кофе", "молоко", "сыр", "шоколад", "чай", "печенье",
     "сок", "масло сливочное", "курица", "яйца",
@@ -225,7 +225,7 @@ def in_list(u: dict, pid: str) -> bool:
     return any(x["id"] == pid for x in u["list"])
 
 
-# ИЗМЕНЕНИЕ 3: Формирование ссылки на OpenStreetMap для магазина
+# ИСПРАВЛЕНО: формирование ссылок на карту
 def store_map_url(s: Store) -> str:
     return f"https://www.openstreetmap.org/?mlat={s.lat}&mlon={s.lon}&zoom=17&layers=M"
 
@@ -237,8 +237,8 @@ def all_stores_map_url(stores: list[Store]) -> str:
     avg_lat = sum(s.lat for s in stores) / len(stores)
     avg_lon = sum(s.lon for s in stores) / len(stores)
     # Zoom зависит от количества магазинов
-    zoom = 14 if len(stores) > 5 else 15
-    return f"https://www.openstreetmap.org/?mlat={avg_lat}&mlon={avg_lon}&zoom={zoom}&layers=M"
+    zoom = 13 if len(stores) > 10 else 14 if len(stores) > 5 else 15
+    return f"https://www.openstreetmap.org/?mlat={avg_lat:.6f}&mlon={avg_lon:.6f}&zoom={zoom}&layers=M"
 
 
 # ---------------- главное меню ----------------
@@ -321,9 +321,8 @@ def render_result(u: dict, term: str, stores_n: int,
 
     rows = []
 
-    # ИЗМЕНЕНИЕ 3: Кнопка карты магазинов (все точки на одной карте)
+    # Кнопка карты магазинов (все точки на одной карте)
     if res:
-        map_url = all_stores_map_url([s for s, _ in res])
         rows.append([btn("🗺 Все магазины на карте", f"map:{qk}")])
 
     # Кнопки избранного и списка
@@ -335,7 +334,7 @@ def render_result(u: dict, term: str, stores_n: int,
     # Сортировка и обновление
     rows.append([btn("↕️ Сортировка", f"sort:{qk}"), btn("🔄 Обновить", f"again:{qk}")])
 
-    # ИЗМЕНЕНИЕ 2: Кнопка «Все магазины» если результатов > MAX_RESULTS
+    # Кнопка «Все магазины» если результатов > MAX_RESULTS
     if total > MAX_RESULTS and page == 0:
         rows.append([btn(f"📋 Все {total} магазинов", f"all:{qk}:1")])
     elif page > 0:
@@ -482,10 +481,11 @@ async def cb_pick(cb: CallbackQuery):
 
 # ---------------- скидки рядом ----------------
 
+# ИСПРАВЛЕНО: теперь показывает ВСЕ категории, не только первые 9
 @router.callback_query(F.data == "menu:deals")
 async def cb_deals(cb: CallbackQuery):
     await cb.answer()
-    rows = [[btn(c.capitalize(), f"deal:{new_pick(c, c, True)}")] for c in CATEGORIES[:9]]
+    rows = [[btn(c.capitalize(), f"deal:{new_pick(c, c, True)}")] for c in CATEGORIES]
     pairs = [rows[i] + rows[i + 1] for i in range(0, len(rows) - 1, 2)]
     # Если нечётное количество — последняя кнопка одна
     if len(rows) % 2 == 1:
@@ -670,25 +670,27 @@ async def cb_again(cb: CallbackQuery):
     await run_availability(cb.message, cb.from_user.id, q["term"], q["od"], edit=True)
 
 
-# ИЗМЕНЕНИЕ 3: Карта магазинов — открывает OSM со всеми точками
+# ИСПРАВЛЕНО: Карта магазинов — открывает OSM со всеми точками
 @router.callback_query(F.data.startswith("map:"))
 async def cb_map(cb: CallbackQuery):
     q = Q.get(cb.data.split(":", 1)[1])
     await cb.answer()
     if not q or "res" not in q:
+        await cb.message.answer("😔 Данные устарели, повторите поиск.")
         return
     stores = [s for s, _ in q["res"]]
     if not stores:
+        await cb.message.answer("😔 Нет магазинов для показа.")
         return
     url = all_stores_map_url(stores)
     await cb.message.answer(
         f"🗺 <b>{len(stores)} магазинов на карте</b>\n\n"
-        f"Нажмите кнопку ниже, чтобы открыть карту:",
+        f"Нажмите кнопку ниже, чтобы открыть карту в браузере:",
         reply_markup=kb([[InlineKeyboardButton(text="🗺 Открыть карту", url=url)]])
     )
 
 
-# ИЗМЕНЕНИЕ 2: Пагинация — показать все магазины
+# Пагинация — показать все магазины
 @router.callback_query(F.data.startswith("all:"))
 async def cb_all_stores(cb: CallbackQuery):
     parts = cb.data.split(":")
