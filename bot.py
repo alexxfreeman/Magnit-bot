@@ -1188,7 +1188,7 @@ async def cb_all_stores(cb: CallbackQuery):
 
 @router.callback_query(F.data.startswith("fav:add:"))
 async def cb_fav_add(cb: CallbackQuery):
-    q = Q.get(cb.data.split(":", 1)[1])
+    q = Q.get(cb.data.split(":", 2)[2])  # было [":", 1][1], стало [":", 2][2]
     u = get_user(cb.from_user.id)
     if not q or not q.get("pid"):
         await cb.answer("Устарело", show_alert=True)
@@ -1263,7 +1263,7 @@ async def cb_fav_check(cb: CallbackQuery):
 
 @router.callback_query(F.data.startswith("list:add:"))
 async def cb_list_add(cb: CallbackQuery):
-    q = Q.get(cb.data.split(":", 1)[1])
+    q = Q.get(cb.data.split(":", 2)[2])  # было [":", 1][1], стало [":", 2][2]
     u = get_user(cb.from_user.id)
     if not q or not q.get("pid"):
         await cb.answer("Устарело", show_alert=True)
