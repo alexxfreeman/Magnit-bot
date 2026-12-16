@@ -20,8 +20,8 @@ from __future__ import annotations
 
 import asyncio
 import html
-import io
 import inspect
+import io
 import json
 import logging
 import os
@@ -168,38 +168,21 @@ def day_stats(day: str | None = None) -> dict:
     })
 
 
-_save_task: asyncio.Task | None = None
-_stats_save_task: asyncio.Task | None = None
-
-
-async def _save_soon():
-    await asyncio.sleep(1.5)
+# ИСПРАВЛЕНО: синхронное сохранение без задержки
+def save_users():
+    """Синхронное сохранение без задержки."""
     try:
         DATA_FILE.write_text(json.dumps(users, ensure_ascii=False), encoding="utf-8")
     except Exception as e:
         log.warning("save_users failed: %s", e)
 
 
-async def _stats_save_soon():
-    await asyncio.sleep(1.5)
+def save_stats():
+    """Синхронное сохранение без задержки."""
     try:
         STATS_FILE.write_text(json.dumps(stats, ensure_ascii=False), encoding="utf-8")
     except Exception as e:
         log.warning("save_stats failed: %s", e)
-
-
-def save_users():
-    global _save_task
-    if _save_task and not _save_task.done():
-        _save_task.cancel()
-    _save_task = asyncio.create_task(_save_soon())
-
-
-def save_stats():
-    global _stats_save_task
-    if _stats_save_task and not _stats_save_task.done():
-        _stats_save_task.cancel()
-    _stats_save_task = asyncio.create_task(_stats_save_soon())
 
 
 def get_user(uid: int) -> dict:
@@ -222,6 +205,7 @@ def get_user(uid: int) -> dict:
 
 # ---------------- статистика: учёт событий ----------------
 
+# ИСПРАВЛЕНО: убраны вызовы save_users() и save_stats() из track()
 def track(uid: int, event: str, term: str | None = None):
     """Счётчик события: у пользователя + за день (+ топ запросов)."""
     u = get_user(uid)
@@ -236,8 +220,6 @@ def track(uid: int, event: str, term: str | None = None):
             qs[t] = qs.get(t, 0) + 1
             if len(qs) > 300:
                 stats["queries"] = dict(sorted(qs.items(), key=lambda kv: -kv[1])[:200])
-    save_users()
-    save_stats()
 
 
 async def activity_middleware(handler, event, data):
@@ -497,7 +479,7 @@ async def send_stores_map(target: Message, res: list[tuple[Store, Product]], u: 
             buf = io.BytesIO()
             img.save(buf, format="PNG")
             buf.seek(0)
-            # ВОТ ИСПРАВЛЕНИЕ: оборачиваем BytesIO в BufferedInputFile
+            # ИСПРАВЛЕНО: оборачиваем BytesIO в BufferedInputFile
             photo = BufferedInputFile(buf.read(), filename="stores_map.png")
             await target.answer_photo(
                 photo, caption=map_caption(res),
@@ -1186,9 +1168,10 @@ async def cb_all_stores(cb: CallbackQuery):
 
 # ---------------- избранное ----------------
 
+# ИСПРАВЛЕНО: используем split(":", 2)[2] для извлечения ключа
 @router.callback_query(F.data.startswith("fav:add:"))
 async def cb_fav_add(cb: CallbackQuery):
-    q = Q.get(cb.data.split(":", 2)[2])  # было [":", 1][1], стало [":", 2][2]
+    q = Q.get(cb.data.split(":", 2)[2])
     u = get_user(cb.from_user.id)
     if not q or not q.get("pid"):
         await cb.answer("Устарело", show_alert=True)
@@ -1202,6 +1185,7 @@ async def cb_fav_add(cb: CallbackQuery):
         track(cb.from_user.id, "favs")
         await cb.answer("⭐ Добавлено в избранное")
     save_users()
+    save_stats()
     if "res" in q:
         text, markup, _ = render_result(u, q["term"], q["stores_n"], q["res"], q["od"], page=0)
         await safe_edit(cb.message, text, markup)
@@ -1261,9 +1245,10 @@ async def cb_fav_check(cb: CallbackQuery):
 
 # ---------------- список покупок ----------------
 
+# ИСПРАВЛЕНО: используем split(":", 2)[2] для извлечения ключа
 @router.callback_query(F.data.startswith("list:add:"))
 async def cb_list_add(cb: CallbackQuery):
-    q = Q.get(cb.data.split(":", 2)[2])  # было [":", 1][1], стало [":", 2][2]
+    q = Q.get(cb.data.split(":", 2)[2])
     u = get_user(cb.from_user.id)
     if not q or not q.get("pid"):
         await cb.answer("Устарело", show_alert=True)
@@ -1277,6 +1262,7 @@ async def cb_list_add(cb: CallbackQuery):
         track(cb.from_user.id, "lists")
         await cb.answer("🛒 Добавлено в список")
     save_users()
+    save_stats()
     if "res" in q:
         text, markup, _ = render_result(u, q["term"], q["stores_n"], q["res"], q["od"], page=0)
         await safe_edit(cb.message, text, markup)
