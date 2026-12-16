@@ -1146,7 +1146,8 @@ async def cb_fav_add(cb: CallbackQuery):
         log.warning("=== fav:add: Устарело (q=%s)", q)
         await cb.answer("Устарело", show_alert=True)
         return
-    pid, name = q["pid"], q.get("name", pid)
+    pid = q["pid"]
+    name = q.get("name", pid)
     log.info("=== fav:add: pid=%s, name=%s", pid, name)
     if in_fav(u, pid):
         u["fav"] = [x for x in u["fav"] if x["id"] != pid]
@@ -1233,7 +1234,8 @@ async def cb_list_add(cb: CallbackQuery):
         log.warning("=== list:add: Устарело (q=%s)", q)
         await cb.answer("Устарело", show_alert=True)
         return
-    pid, name = q["pid"], q.get("name", pid)
+    pid = q["pid"]
+    name = q.get("name", pid)
     log.info("=== list:add: pid=%s, name=%s", pid, name)
     if in_list(u, pid):
         u["list"] = [x for x in u["list"] if x["id"] != pid]
