@@ -60,7 +60,7 @@ try:
     from staticmap import CircleMarker, IconMarker, StaticMap
     from PIL import Image, ImageDraw, ImageFont
     HAS_STATICMAP = True
-except ImportError:  # бот работает и без staticmap — карта будет ссылками
+except ImportError:
     HAS_STATICMAP = False
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -1137,30 +1137,21 @@ async def cb_all_stores(cb: CallbackQuery):
 @router.callback_query(F.data.startswith("fav:add:"))
 async def cb_fav_add(cb: CallbackQuery):
     key = cb.data.split(":", 2)[2]
-    log.info("=== fav:add: key=%s, cb.data=%s", key, cb.data)
     q = Q.get(key)
-    log.info("=== fav:add: q=%s", q)
     u = get_user(cb.from_user.id)
-    log.info("=== fav:add: u['fav'] до=%s", u["fav"])
     if not q or not q.get("pid"):
-        log.warning("=== fav:add: Устарело (q=%s)", q)
         await cb.answer("Устарело", show_alert=True)
         return
     pid = q["pid"]
     name = q.get("name", pid)
-    log.info("=== fav:add: pid=%s, name=%s", pid, name)
     if in_fav(u, pid):
         u["fav"] = [x for x in u["fav"] if x["id"] != pid]
-        log.info("=== fav:add: УБРАНО, теперь %d", len(u["fav"]))
         await cb.answer("Убрано из избранного")
     else:
         u["fav"].append({"id": pid, "name": name})
-        log.info("=== fav:add: ДОБАВЛЕНО, теперь %d", len(u["fav"]))
         track(cb.from_user.id, "favs")
         await cb.answer("⭐ Добавлено в избранное")
     save_users()
-    log.info("=== fav:add: u['fav'] после=%s", u["fav"])
-    log.info("=== fav:add: users['%s']['fav']=%s", cb.from_user.id, users.get(str(cb.from_user.id), {}).get("fav"))
     save_stats()
     if "res" in q:
         text, markup, _ = render_result(u, q["term"], q["stores_n"], q["res"], q["od"], page=0)
@@ -1171,7 +1162,6 @@ async def cb_fav_add(cb: CallbackQuery):
 async def cb_fav_list(cb: CallbackQuery):
     await cb.answer()
     u = get_user(cb.from_user.id)
-    log.info("=== fav:list: u['fav']=%s", u["fav"])
     if not u["fav"]:
         await safe_edit(cb.message, "⭐ Избранное пусто.\nНайдите товар и нажмите «⭐ В избранное».",
                         kb([[btn("🔎 Найти товар", "menu:search")], [btn("◀️ Меню", "menu:main")]]))
@@ -1225,30 +1215,21 @@ async def cb_fav_check(cb: CallbackQuery):
 @router.callback_query(F.data.startswith("list:add:"))
 async def cb_list_add(cb: CallbackQuery):
     key = cb.data.split(":", 2)[2]
-    log.info("=== list:add: key=%s, cb.data=%s", key, cb.data)
     q = Q.get(key)
-    log.info("=== list:add: q=%s", q)
     u = get_user(cb.from_user.id)
-    log.info("=== list:add: u['list'] до=%s", u["list"])
     if not q or not q.get("pid"):
-        log.warning("=== list:add: Устарело (q=%s)", q)
         await cb.answer("Устарело", show_alert=True)
         return
     pid = q["pid"]
     name = q.get("name", pid)
-    log.info("=== list:add: pid=%s, name=%s", pid, name)
     if in_list(u, pid):
         u["list"] = [x for x in u["list"] if x["id"] != pid]
-        log.info("=== list:add: УБРАНО, теперь %d", len(u["list"]))
         await cb.answer("Убрано из списка")
     else:
         u["list"].append({"id": pid, "name": name})
-        log.info("=== list:add: ДОБАВЛЕНО, теперь %d", len(u["list"]))
         track(cb.from_user.id, "lists")
         await cb.answer("🛒 Добавлено в список")
     save_users()
-    log.info("=== list:add: u['list'] после=%s", u["list"])
-    log.info("=== list:add: users['%s']['list']=%s", cb.from_user.id, users.get(str(cb.from_user.id), {}).get("list"))
     save_stats()
     if "res" in q:
         text, markup, _ = render_result(u, q["term"], q["stores_n"], q["res"], q["od"], page=0)
@@ -1259,7 +1240,6 @@ async def cb_list_add(cb: CallbackQuery):
 async def cb_list_view(cb: CallbackQuery):
     await cb.answer()
     u = get_user(cb.from_user.id)
-    log.info("=== list:view: u['list']=%s", u["list"])
     rows = []
     for x in u["list"][:15]:
         k = new_pick(x["id"], x["name"], False)
