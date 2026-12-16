@@ -1187,7 +1187,7 @@ async def cb_fav_list(cb: CallbackQuery):
 
 @router.callback_query(F.data.startswith("fav:del:"))
 async def cb_fav_del(cb: CallbackQuery):
-    info = PICK.get(cb.data.split(":", 1)[2])
+    info = PICK.get(cb.data.split(":", 2)[2])
     u = get_user(cb.from_user.id)
     if info:
         u["fav"] = [x for x in u["fav"] if x["id"] != info["id"]]
@@ -1308,7 +1308,7 @@ async def on_list_add(m: Message, state: FSMContext):
 
 @router.callback_query(F.data.startswith("list:del:"))
 async def cb_list_del(cb: CallbackQuery):
-    info = PICK.get(cb.data.split(":", 1)[2])
+    info = PICK.get(cb.data.split(":", 2)[2])
     u = get_user(cb.from_user.id)
     if info:
         u["list"] = [x for x in u["list"] if x["id"] != info["id"]]
